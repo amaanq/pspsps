@@ -5,6 +5,7 @@ use std::{
    },
    env,
    fs,
+   net::IpAddr,
    path::{
       Path,
       PathBuf,
@@ -24,18 +25,24 @@ use crate::{
       HostSpec,
       TransportKind,
    },
+   ui::theme::{
+      self,
+      Theme,
+   },
 };
 
 const DEFAULT_INTERVAL_MS: u64 = 1000;
-const MIN_INTERVAL_MS: u64 = 250;
+const MIN_INTERVAL_MS: u64 = 100;
 const CONFIG_DIR_NAME: &str = "swarm";
-const CONFIG_FILE_NAME: &str = "config.toml";
-/// SSH aliases for git forges, which are remotes rather than fleet machines.
 const IGNORED_SSH_HOSTS: [&str; 4] = ["github.com", "gitlab.com", "codeberg.org", "bitbucket.org"];
 
 /// Native multi-host system monitor over plain SSH.
 #[derive(Debug, Parse)]
 #[pound(name = "swarm")]
+#[expect(
+   clippy::struct_excessive_bools,
+   reason = "independent CLI flags parsed by pound"
+)]
 pub struct Cli {
    /// Hosts to monitor. When omitted, hosts are loaded from the config file or
    /// SSH config.
@@ -45,15 +52,19 @@ pub struct Cli {
    #[pound(long, short = 'c', env = "SWARM_CONFIG", value_name = "PATH")]
    pub config: Option<PathBuf>,
 
-   /// Probe interval in milliseconds (minimum 250).
+   /// Probe interval in milliseconds (minimum 100).
    #[pound(long, short = 'i', env = "SWARM_INTERVAL_MS", value_name = "MS")]
    pub interval_ms: Option<u64>,
+
+   /// Hide offline hosts in the overview (toggle live with `o`).
+   #[pound(long)]
+   pub hide_offline: bool,
 
    /// Disable local /proc fast-path and always use remote transport.
    #[pound(long)]
    pub no_local: bool,
 
-   /// Use quicsh (`qsh`) instead of `ssh` for remote hosts.
+   /// Use quicsh (`qsh`) with automatic fallback to `ssh` for remote hosts.
    #[pound(long)]
    pub qsh: bool,
 
@@ -64,50 +75,75 @@ pub struct Cli {
    /// Override the SSH config file used for fallback host discovery.
    #[pound(long, value_name = "PATH")]
    pub ssh_config: Option<PathBuf>,
+
+   /// Theme name (`ansi`, `mono`, a theme file name, or a `.toml` / `.theme`
+   /// path).
+   #[pound(long, env = "SWARM_THEME", value_name = "NAME")]
+   pub theme: Option<String>,
+
+   /// Additional directory searched for `<name>.toml` / `<name>.theme` files.
+   #[pound(long, env = "SWARM_THEMES_DIR", value_name = "PATH")]
+   pub themes_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
 pub struct AppConfig {
-   pub hosts:       Vec<HostSpec>,
-   pub interval:    Duration,
-   pub show_hidden: bool,
+   pub hosts:        Vec<HostSpec>,
+   pub interval:     Duration,
+   pub show_hidden:  bool,
+   pub hide_offline: bool,
+   pub theme:        Theme,
 }
 
 impl AppConfig {
    pub fn load(cli: &Cli) -> Result<Self> {
-      let file_config = load_sources(cli)?;
-      let interval = resolve_interval(cli, file_config.as_ref())?;
+      let file_cfg = load_sources(cli)?;
+      let interval = resolve_interval(cli, file_cfg.as_ref())?;
+      let theme = resolve_theme(cli, file_cfg.as_ref())?;
       let show_hidden = cli.show_hidden
-         || file_config
+         || file_cfg
             .as_ref()
-            .and_then(|config| config.show_hidden)
+            .and_then(|cfg| cfg.show_hidden)
             .unwrap_or(false);
-      let local_fast_path = file_config
-         .as_ref()
-         .and_then(|config| config.local_fast_path)
-         .unwrap_or(true)
-         && !cli.no_local;
+      let hide_offline = cli.hide_offline
+         || file_cfg
+            .as_ref()
+            .and_then(|cfg| cfg.hide_offline)
+            .unwrap_or(false);
+      let local_fast_path = !cli.no_local
+         && file_cfg
+            .as_ref()
+            .and_then(|cfg| cfg.local_fast_path)
+            .unwrap_or(true);
       let default_transport = if cli.qsh {
          TransportKind::Qsh
       } else {
-         file_config
+         file_cfg
             .as_ref()
-            .and_then(|config| config.transport)
+            .and_then(|cfg| cfg.transport)
             .unwrap_or(TransportKind::Ssh)
       };
-      let mut hosts = if cli.hosts.is_empty() {
-         match file_config {
-            Some(config) if !config.hosts.is_empty() => {
-               config
-                  .hosts
-                  .into_iter()
-                  .map(|entry| host_entry_to_spec(entry, default_transport))
-                  .collect()
-            },
-            _ => discover_ssh_hosts(cli, default_transport),
-         }
+      let exclude = file_cfg.as_ref().map_or_default(|cfg| cfg.exclude.clone());
+      let mut hosts: Vec<HostSpec> = if !cli.hosts.is_empty() {
+         cli.hosts
+            .iter()
+            .map(|arg| parse_host_argument(arg, default_transport))
+            .collect()
+      } else if let Some(cfg) = file_cfg
+         && !cfg.hosts.is_empty()
+      {
+         cfg.hosts
+            .into_iter()
+            .map(|(mut spec, override_transport, _)| {
+               spec.transport = override_transport.unwrap_or(default_transport);
+               spec
+            })
+            .collect()
       } else {
-         cli_host_specs(cli, default_transport)
+         discover_ssh_hosts(cli, default_transport)
+            .into_iter()
+            .filter(|host| !is_excluded(&host.name, &exclude))
+            .collect()
       };
       if hosts.is_empty() {
          return Err(Error::NoHosts);
@@ -117,504 +153,522 @@ impl AppConfig {
          hosts,
          interval,
          show_hidden,
+         hide_offline,
+         theme,
       })
    }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct FileConfig {
    path:            PathBuf,
-   interval_ms:     Option<Located<u64>>,
+   interval_ms:     Option<(u64, usize)>,
    show_hidden:     Option<bool>,
+   hide_offline:    Option<bool>,
    local_fast_path: Option<bool>,
    transport:       Option<TransportKind>,
-   hosts:           Vec<HostEntry>,
+   theme_name:      Option<(String, usize)>,
+   themes_dir:      Option<PathBuf>,
+   theme_overrides: Vec<(String, String, usize)>,
+   exclude:         Vec<String>,
+   hosts:           Vec<(HostSpec, Option<TransportKind>, usize)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Section {
+   TopLevel,
+   HostTable,
+   ThemeTable,
 }
 
 #[derive(Debug)]
-struct HostEntry {
-   name:      String,
-   target:    Option<String>,
-   label:     Option<String>,
-   arch_hint: Option<String>,
-   hidden:    bool,
-   ssh_args:  Vec<String>,
-   transport: Option<TransportKind>,
-   line:      usize,
-}
-
-impl HostEntry {
-   const fn new(line: usize) -> Self {
-      Self {
-         name: String::new(),
-         target: None,
-         label: None,
-         arch_hint: None,
-         hidden: false,
-         ssh_args: Vec::new(),
-         transport: None,
-         line,
-      }
-   }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Located<T> {
-   value: T,
-   line:  usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum TokenKind {
-   Bare(String),
-   Str(String),
-   LeftBracket,
-   RightBracket,
-   Assign,
-   Comma,
-   Newline,
-}
-
-#[derive(Debug, Clone)]
-struct Lexeme {
-   line: usize,
-   kind: TokenKind,
-}
-
-#[derive(Debug)]
-enum Value {
+enum TomlVal {
    Str(String),
    Bool(bool),
    Int(u64),
    StrArray(Vec<String>),
 }
 
-struct Cursor<'input> {
-   input:  &'input str,
-   path:   PathBuf,
-   offset: usize,
-   line:   usize,
-}
-
-impl<'input> Cursor<'input> {
-   fn new(path: &Path, input: &'input str) -> Self {
-      Self {
-         input,
-         path: path.to_path_buf(),
-         offset: 0,
-         line: 1,
-      }
-   }
-
-   fn peek(&self) -> Option<char> {
-      self.input.get(self.offset..)?.chars().next()
-   }
-
-   fn bump(&mut self) -> Option<char> {
-      let character = self.peek()?;
-      self.offset += character.len_utf8();
-      if character == '\n' {
-         self.line += 1;
-      }
-      Some(character)
-   }
-
-   fn error(&self, detail: impl Into<String>) -> Error {
-      Error::ConfigParse {
-         path:   self.path.clone(),
-         line:   self.line,
-         detail: detail.into(),
-      }
+fn cfg_err(path: &Path, line: usize, detail: impl Into<String>) -> Error {
+   Error::ConfigParse {
+      path: path.to_path_buf(),
+      line,
+      detail: detail.into(),
    }
 }
 
-struct TomlParser<'path> {
-   path:          &'path Path,
-   lexemes:       Vec<Lexeme>,
-   cursor:        usize,
-   line:          usize,
-   in_host_table: bool,
-}
+fn parse_config(path: &Path, content: &str) -> Result<FileConfig> {
+   let mut cfg = FileConfig {
+      path: path.to_path_buf(),
+      ..FileConfig::default()
+   };
+   let mut section = Section::TopLevel;
+   let mut lines = content.lines().enumerate();
 
-impl<'path> TomlParser<'path> {
-   fn new(path: &'path Path, content: &str) -> Result<Self> {
-      Ok(Self {
-         path,
-         lexemes: lex_config(path, content)?,
-         cursor: 0,
-         line: 1,
-         in_host_table: false,
-      })
-   }
+   while let Some((idx, raw_line)) = lines.next() {
+      let line_num = idx + 1;
+      let line = strip_comment(raw_line).trim();
+      if line.is_empty() {
+         continue;
+      }
+      if line.starts_with('[') {
+         if let Some(name) = line
+            .strip_prefix("[[")
+            .and_then(|rest| rest.strip_suffix("]]"))
+         {
+            if name.trim() != "hosts" {
+               return Err(cfg_err(
+                  path,
+                  line_num,
+                  format!("unsupported table `{}`", name.trim()),
+               ));
+            }
+            section = Section::HostTable;
+            cfg.hosts.push((
+               HostSpec::new(String::new(), TransportKind::Ssh),
+               None,
+               line_num,
+            ));
+         } else if let Some(name) = line
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+         {
+            if name.trim() != "theme" {
+               return Err(cfg_err(
+                  path,
+                  line_num,
+                  format!("unsupported table `{}`", name.trim()),
+               ));
+            }
+            section = Section::ThemeTable;
+         } else {
+            return Err(cfg_err(path, line_num, "malformed table header"));
+         }
+         continue;
+      }
 
-   fn parse_document(&mut self) -> Result<FileConfig> {
-      let mut config = FileConfig {
-         path:            self.path.to_path_buf(),
-         interval_ms:     None,
-         show_hidden:     None,
-         local_fast_path: None,
-         transport:       None,
-         hosts:           Vec::new(),
+      let Some((raw_key, raw_val)) = line.split_once('=') else {
+         return Err(cfg_err(path, line_num, "expected `key = value`"));
       };
-      loop {
-         self.skip_newlines();
-         let Some(lexeme) = self.take() else {
-            break;
-         };
-         match lexeme.kind {
-            TokenKind::LeftBracket => self.parse_table_header(&mut config)?,
-            TokenKind::Bare(key) => self.parse_assignment(&mut config, &key)?,
-            TokenKind::Str(_)
-            | TokenKind::RightBracket
-            | TokenKind::Assign
-            | TokenKind::Comma
-            | TokenKind::Newline => return Err(self.error("expected a key or table header")),
+      let key = raw_key.trim();
+      if key.is_empty()
+         || !key
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+      {
+         return Err(cfg_err(path, line_num, format!("invalid key `{key}`")));
+      }
+      let mut val_buf = raw_val.trim().to_owned();
+      if val_buf.starts_with('[') {
+         while find_unquoted(&val_buf, ']').is_none() {
+            let Some((_, cont_line)) = lines.next() else {
+               return Err(cfg_err(path, line_num, "unterminated array"));
+            };
+            let cleaned = strip_comment(cont_line).trim();
+            if !cleaned.is_empty() {
+               val_buf.push(' ');
+               val_buf.push_str(cleaned);
+            }
          }
       }
-      for entry in &config.hosts {
-         if entry.name.is_empty() {
-            return Err(Error::ConfigParse {
-               path:   config.path.clone(),
-               line:   entry.line,
-               detail: "host entry is missing required key `name`".to_owned(),
-            });
+      let value = parse_toml_value(path, line_num, &val_buf)?;
+      apply_config_assignment(&mut cfg, section, path, line_num, key, value)?;
+   }
+
+   for &(ref spec, _, line_num) in &cfg.hosts {
+      if spec.name.is_empty() {
+         return Err(cfg_err(
+            path,
+            line_num,
+            "host entry is missing required key `name`",
+         ));
+      }
+   }
+   Ok(cfg)
+}
+
+fn apply_config_assignment(
+   cfg: &mut FileConfig,
+   section: Section,
+   path: &Path,
+   line: usize,
+   key: &str,
+   value: TomlVal,
+) -> Result<()> {
+   let type_err = |expected: &str| cfg_err(path, line, format!("key `{key}` expects {expected}"));
+   match section {
+      Section::TopLevel => {
+         match (key, value) {
+            ("interval_ms", TomlVal::Int(ms)) => cfg.interval_ms = Some((ms, line)),
+            ("show_hidden", TomlVal::Bool(show)) => cfg.show_hidden = Some(show),
+            ("hide_offline", TomlVal::Bool(hide)) => cfg.hide_offline = Some(hide),
+            ("local_fast_path", TomlVal::Bool(enabled)) => cfg.local_fast_path = Some(enabled),
+            ("transport", TomlVal::Str(kind)) => {
+               cfg.transport = Some(parse_transport(path, line, &kind)?);
+            },
+            ("theme", TomlVal::Str(name)) => cfg.theme_name = Some((name, line)),
+            ("themes_dir", TomlVal::Str(dir)) => cfg.themes_dir = Some(PathBuf::from(dir)),
+            ("exclude", TomlVal::StrArray(patterns)) => cfg.exclude = patterns,
+            ("interval_ms", _) => return Err(type_err("an integer")),
+            ("show_hidden" | "hide_offline" | "local_fast_path", _) => {
+               return Err(type_err("a boolean"));
+            },
+            ("transport", _) => return Err(type_err("a string (`\"ssh\"` or `\"qsh\"`)")),
+            ("theme" | "themes_dir", _) => return Err(type_err("a string")),
+            ("exclude", _) => return Err(type_err("an array of strings")),
+            _ => return Err(cfg_err(path, line, format!("unknown key `{key}`"))),
          }
-      }
-      Ok(config)
-   }
-
-   fn parse_table_header(&mut self, config: &mut FileConfig) -> Result<()> {
-      let is_array = matches!(self.peek_kind(), Some(TokenKind::LeftBracket));
-      if is_array {
-         let _ = self.take();
-      }
-      let Some(Lexeme {
-         line: _lex_line,
-         kind: TokenKind::Bare(table_name),
-      }) = self.take()
-      else {
-         return Err(self.error("expected a table name"));
-      };
-      self.take_punctuation(&TokenKind::RightBracket, "expected `]`")?;
-      if is_array {
-         self.take_punctuation(&TokenKind::RightBracket, "expected `]]`")?;
-      }
-      if table_name != "hosts" || !is_array {
-         return Err(self.error(format!("unsupported table `{table_name}`")));
-      }
-      self.in_host_table = true;
-      config.hosts.push(HostEntry::new(self.line));
-      self.finish_statement()
-   }
-
-   fn parse_assignment(&mut self, config: &mut FileConfig, key: &str) -> Result<()> {
-      self.take_punctuation(&TokenKind::Assign, "expected `=` after key")?;
-      let value = self.parse_value()?;
-      if self.in_host_table {
-         let Some(entry) = config.hosts.last_mut() else {
-            return Err(self.error("expected a host entry"));
+      },
+      Section::HostTable => {
+         let Some(&mut (ref mut spec, ref mut transport, _)) = cfg.hosts.last_mut() else {
+            return Err(cfg_err(path, line, "expected a host entry"));
          };
-         self.assign_host(entry, key, value)?;
-      } else {
-         self.assign_top_level(config, key, value)?;
-      }
-      self.finish_statement()
+         match (key, value) {
+            ("name", TomlVal::Str(name)) => spec.name = name,
+            ("target", TomlVal::Str(target)) => spec.target = Some(target),
+            ("label", TomlVal::Str(label)) => spec.label = Some(label),
+            ("arch", TomlVal::Str(arch)) => spec.arch_hint = Some(arch),
+            ("hidden", TomlVal::Bool(hidden)) => spec.hidden = hidden,
+            ("ssh_args", TomlVal::StrArray(args)) => spec.ssh_args = args,
+            ("transport", TomlVal::Str(kind)) => {
+               *transport = Some(parse_transport(path, line, &kind)?);
+            },
+            ("name" | "target" | "label" | "arch", _) => return Err(type_err("a string")),
+            ("transport", _) => return Err(type_err("a string (`\"ssh\"` or `\"qsh\"`)")),
+            ("hidden", _) => return Err(type_err("a boolean")),
+            ("ssh_args", _) => return Err(type_err("an array of strings")),
+            _ => return Err(cfg_err(path, line, format!("unknown host key `{key}`"))),
+         }
+      },
+      Section::ThemeTable => {
+         let TomlVal::Str(color_text) = value else {
+            return Err(type_err("a color string (ANSI name or `#rrggbb`)"));
+         };
+         cfg.theme_overrides.push((key.to_owned(), color_text, line));
+      },
    }
+   Ok(())
+}
 
-   fn assign_top_level(&self, config: &mut FileConfig, key: &str, value: Value) -> Result<()> {
-      match (key, value) {
-         ("interval_ms", Value::Int(milliseconds)) => {
-            config.interval_ms = Some(Located {
-               value: milliseconds,
-               line:  self.line,
-            });
-         },
-         ("show_hidden", Value::Bool(show)) => config.show_hidden = Some(show),
-         ("local_fast_path", Value::Bool(enabled)) => config.local_fast_path = Some(enabled),
-         ("transport", Value::Str(kind)) => {
-            config.transport = Some(self.parse_transport(&kind)?);
-         },
-         ("interval_ms", _) => return Err(self.type_error(key, "an integer")),
-         ("show_hidden" | "local_fast_path", _) => {
-            return Err(self.type_error(key, "a boolean"));
-         },
-         ("transport", _) => return Err(self.type_error(key, "a string (`\"ssh\"` or `\"qsh\"`)")),
-         _ => return Err(self.error(format!("unknown key `{key}`"))),
-      }
-      Ok(())
+fn parse_transport(path: &Path, line: usize, raw: &str) -> Result<TransportKind> {
+   match raw {
+      "ssh" => Ok(TransportKind::Ssh),
+      "qsh" => Ok(TransportKind::Qsh),
+      _ => {
+         Err(cfg_err(
+            path,
+            line,
+            format!("unsupported transport `{raw}` (expected `ssh` or `qsh`)"),
+         ))
+      },
    }
+}
 
-   fn assign_host(&self, entry: &mut HostEntry, key: &str, value: Value) -> Result<()> {
-      match (key, value) {
-         ("name", Value::Str(name)) => entry.name = name,
-         ("target", Value::Str(target)) => entry.target = Some(target),
-         ("label", Value::Str(label)) => entry.label = Some(label),
-         ("arch", Value::Str(arch)) => entry.arch_hint = Some(arch),
-         ("hidden", Value::Bool(hidden)) => entry.hidden = hidden,
-         ("ssh_args", Value::StrArray(args)) => entry.ssh_args = args,
-         ("transport", Value::Str(kind)) => {
-            entry.transport = Some(self.parse_transport(&kind)?);
-         },
-         ("name" | "target" | "label" | "arch", _) => {
-            return Err(self.type_error(key, "a string"));
-         },
-         ("transport", _) => return Err(self.type_error(key, "a string (`\"ssh\"` or `\"qsh\"`)")),
-         ("hidden", _) => return Err(self.type_error(key, "a boolean")),
-         ("ssh_args", _) => return Err(self.type_error(key, "an array of strings")),
-         _ => return Err(self.error(format!("unknown host key `{key}`"))),
+fn parse_toml_value(path: &Path, line: usize, raw: &str) -> Result<TomlVal> {
+   let trimmed = raw.trim();
+   if trimmed.starts_with(['"', '\'']) {
+      let (text, rest) = parse_quoted_str(path, line, trimmed)?;
+      if !rest.trim().is_empty() {
+         return Err(cfg_err(path, line, "expected end of line"));
       }
-      Ok(())
+      return Ok(TomlVal::Str(text));
    }
-
-   fn parse_transport(&self, raw: &str) -> Result<TransportKind> {
-      match raw {
-         "ssh" => Ok(TransportKind::Ssh),
-         "qsh" => Ok(TransportKind::Qsh),
-         _ => {
-            Err(self.error(format!(
-               "unsupported transport `{raw}` (expected `ssh` or `qsh`)"
-            )))
-         },
-      }
-   }
-
-   fn parse_value(&mut self) -> Result<Value> {
-      let Some(lexeme) = self.take() else {
-         return Err(self.error("expected a value"));
+   if let Some(inner) = trimmed.strip_prefix('[') {
+      let Some(mut rest) = inner.strip_suffix(']').map(str::trim) else {
+         return Err(cfg_err(path, line, "unterminated array"));
       };
-      match lexeme.kind {
-         TokenKind::Str(value) => Ok(Value::Str(value)),
-         TokenKind::Bare(word) => self.parse_bare_value(&word),
-         TokenKind::LeftBracket => self.parse_string_array(),
-         TokenKind::RightBracket | TokenKind::Assign | TokenKind::Comma | TokenKind::Newline => {
-            Err(self.error("expected a value"))
-         },
-      }
-   }
-
-   fn parse_bare_value(&self, word: &str) -> Result<Value> {
-      if word == "true" {
-         return Ok(Value::Bool(true));
-      }
-      if word == "false" {
-         return Ok(Value::Bool(false));
-      }
-      word.parse::<u64>().map_or_else(
-         |_| Err(self.error(format!("invalid value `{word}`"))),
-         |number| Ok(Value::Int(number)),
-      )
-   }
-
-   fn parse_string_array(&mut self) -> Result<Value> {
       let mut values = Vec::new();
-      loop {
-         self.skip_newlines();
-         if matches!(self.peek_kind(), Some(TokenKind::RightBracket)) {
-            let _ = self.take();
-            return Ok(Value::StrArray(values));
+      while !rest.is_empty() {
+         let (item, after) = parse_quoted_str(path, line, rest)?;
+         values.push(item);
+         rest = after.trim();
+         if rest.is_empty() {
+            break;
          }
-         let Some(lexeme) = self.take() else {
-            return Err(self.error("unterminated array"));
+         let Some(next) = rest.strip_prefix(',') else {
+            return Err(cfg_err(path, line, "expected `,` or `]` in array"));
          };
-         let TokenKind::Str(value) = lexeme.kind else {
-            return Err(self.error("expected a quoted string in array"));
-         };
-         values.push(value);
-         self.skip_newlines();
-         let Some(separator) = self.take() else {
-            return Err(self.error("unterminated array"));
-         };
-         match separator.kind {
-            TokenKind::Comma => {},
-            TokenKind::RightBracket => return Ok(Value::StrArray(values)),
-            TokenKind::Bare(_)
-            | TokenKind::Str(_)
-            | TokenKind::LeftBracket
-            | TokenKind::Assign
-            | TokenKind::Newline => return Err(self.error("expected `,` or `]` in array")),
-         }
+         rest = next.trim();
       }
+      return Ok(TomlVal::StrArray(values));
    }
-
-   fn take(&mut self) -> Option<Lexeme> {
-      let lexeme = self.lexemes.get(self.cursor).cloned()?;
-      self.cursor += 1;
-      self.line = lexeme.line;
-      Some(lexeme)
-   }
-
-   fn peek_kind(&self) -> Option<&TokenKind> {
-      self.lexemes.get(self.cursor).map(|lexeme| &lexeme.kind)
-   }
-
-   fn skip_newlines(&mut self) {
-      while matches!(self.peek_kind(), Some(TokenKind::Newline)) {
-         let _ = self.take();
-      }
-   }
-
-   fn take_punctuation(&mut self, expected: &TokenKind, detail: &str) -> Result<()> {
-      match self.take() {
-         Some(lexeme) if lexeme.kind == *expected => Ok(()),
-         _ => Err(self.error(detail)),
-      }
-   }
-
-   fn finish_statement(&mut self) -> Result<()> {
-      let Some(lexeme) = self.take() else {
-         return Ok(());
-      };
-      if matches!(lexeme.kind, TokenKind::Newline) {
-         return Ok(());
-      }
-      Err(self.error("expected end of line"))
-   }
-
-   fn error(&self, detail: impl Into<String>) -> Error {
-      Error::ConfigParse {
-         path:   self.path.to_path_buf(),
-         line:   self.line,
-         detail: detail.into(),
-      }
-   }
-
-   fn type_error(&self, key: &str, expected: &str) -> Error {
-      self.error(format!("key `{key}` expects {expected}"))
+   match trimmed {
+      "true" => Ok(TomlVal::Bool(true)),
+      "false" => Ok(TomlVal::Bool(false)),
+      _ => {
+         trimmed
+            .parse::<u64>()
+            .map(TomlVal::Int)
+            .map_err(|_| cfg_err(path, line, format!("invalid value `{trimmed}`")))
+      },
    }
 }
 
-#[derive(Debug)]
-struct SshBlock {
-   patterns: Vec<String>,
-   user:     Option<String>,
+fn parse_quoted_str<'inp>(
+   path: &Path,
+   line: usize,
+   input: &'inp str,
+) -> Result<(String, &'inp str)> {
+   let mut chars = input.char_indices();
+   let Some((_, quote)) = chars.next() else {
+      return Err(cfg_err(path, line, "expected a quoted string"));
+   };
+   if quote == '\'' {
+      let Some(end) = input.get(1..).and_then(|rest| rest.find('\'')) else {
+         return Err(cfg_err(path, line, "unterminated literal string"));
+      };
+      let value = input.get(1..=end).unwrap_or("");
+      return Ok((value.to_owned(), input.get(end + 2..).unwrap_or("")));
+   }
+   if quote != '"' {
+      return Err(cfg_err(path, line, "expected a quoted string"));
+   }
+   let mut out = String::new();
+   while let Some((idx, character)) = chars.next() {
+      match character {
+         '"' => return Ok((out, input.get(idx + 1..).unwrap_or(""))),
+         '\\' => {
+            let Some((_, escaped)) = chars.next() else {
+               return Err(cfg_err(path, line, "unterminated escape sequence"));
+            };
+            match escaped {
+               '"' => out.push('"'),
+               '\\' => out.push('\\'),
+               'n' => out.push('\n'),
+               't' => out.push('\t'),
+               other => return Err(cfg_err(path, line, format!("invalid escape `\\{other}`"))),
+            }
+         },
+         other => out.push(other),
+      }
+   }
+   Err(cfg_err(path, line, "unterminated string"))
+}
+
+fn strip_comment(line: &str) -> &str {
+   find_unquoted(line, '#').map_or(line, |idx| line.get(..idx).unwrap_or(line))
+}
+
+fn find_unquoted(text: &str, needle: char) -> Option<usize> {
+   let (mut in_double, mut in_single, mut escaped) = (false, false, false);
+   for (idx, character) in text.char_indices() {
+      if escaped {
+         escaped = false;
+         continue;
+      }
+      match character {
+         '\\' if in_double => escaped = true,
+         '"' if !in_single => in_double = !in_double,
+         '\'' if !in_double => in_single = !in_single,
+         ch if ch == needle && !in_double && !in_single => return Some(idx),
+         _ => {},
+      }
+   }
+   None
+}
+
+fn config_base_dirs() -> Vec<PathBuf> {
+   let mut dirs = Vec::new();
+   if let Some(config_home) = env::var_os("XDG_CONFIG_HOME") {
+      dirs.push(PathBuf::from(config_home).join(CONFIG_DIR_NAME));
+   }
+   if let Some(home) = env::var_os("HOME") {
+      dirs.push(PathBuf::from(home).join(".config").join(CONFIG_DIR_NAME));
+   }
+   dirs.push(PathBuf::from("/etc").join(CONFIG_DIR_NAME));
+   dirs
 }
 
 fn load_sources(cli: &Cli) -> Result<Option<FileConfig>> {
-   if cli.config.is_some() {
-      return load_explicit_config(cli);
+   if let Some(ref path) = cli.config {
+      let content = fs::read_to_string(path).map_err(|cause| {
+         Error::ConfigFile {
+            action: "read config file",
+            path: path.clone(),
+            cause,
+         }
+      })?;
+      return parse_config(path, &content).map(Some);
    }
-   if cli.hosts.is_empty() {
-      return load_implicit_config();
-   }
-   Ok(None)
-}
-
-fn load_explicit_config(cli: &Cli) -> Result<Option<FileConfig>> {
-   cli.config
-      .as_ref()
-      .map_or(Ok(None), |path| read_config_file(path).map(Some))
-}
-
-fn load_implicit_config() -> Result<Option<FileConfig>> {
-   for path in implicit_config_paths() {
-      if let Some(config) = try_read_config_file(&path)? {
-         return Ok(Some(config));
+   for dir in config_base_dirs() {
+      let path = dir.join("config.toml");
+      if let Ok(content) = fs::read_to_string(&path) {
+         return parse_config(&path, &content).map(Some);
       }
    }
    Ok(None)
 }
 
-fn implicit_config_paths() -> Vec<PathBuf> {
-   let mut paths = Vec::new();
-   if let Some(config_home) = env::var_os("XDG_CONFIG_HOME") {
-      let base = PathBuf::from(config_home);
-      paths.push(base.join(CONFIG_DIR_NAME).join(CONFIG_FILE_NAME));
+fn resolve_theme(cli: &Cli, file_config: Option<&FileConfig>) -> Result<Theme> {
+   if env::var_os("NO_COLOR").is_some_and(|val| !val.is_empty()) && cli.theme.is_none() {
+      return Ok(Theme::monochrome());
    }
-   if let Some(home) = env::var_os("HOME") {
-      let base = PathBuf::from(home).join(".config");
-      paths.push(base.join(CONFIG_DIR_NAME).join(CONFIG_FILE_NAME));
+   let extra_dir = cli
+      .themes_dir
+      .as_deref()
+      .or_else(|| file_config?.themes_dir.as_deref());
+   let mut resolved = if let Some(ref name) = cli.theme {
+      load_named_theme(name, extra_dir, None)?
+   } else if let Some(cfg) = file_config
+      && let Some((ref name, line)) = cfg.theme_name
+   {
+      load_named_theme(name, extra_dir, Some((&cfg.path, line)))?
+   } else {
+      Theme::ansi()
+   };
+   if let Some(cfg) = file_config {
+      for &(ref key, ref value, line) in &cfg.theme_overrides {
+         apply_theme_entry(&mut resolved, &cfg.path, line, key, value)?;
+      }
    }
-   paths.push(
-      PathBuf::from("/etc")
-         .join(CONFIG_DIR_NAME)
-         .join(CONFIG_FILE_NAME),
-   );
-   paths
+   Ok(resolved)
 }
 
-fn read_config_file(path: &Path) -> Result<FileConfig> {
+fn load_named_theme(
+   name: &str,
+   extra_dir: Option<&Path>,
+   source: Option<(&Path, usize)>,
+) -> Result<Theme> {
+   match name.to_ascii_lowercase().as_str() {
+      "ansi" | "default" | "tty" => return Ok(Theme::ansi()),
+      "mono" | "monochrome" | "none" => return Ok(Theme::monochrome()),
+      _ => {},
+   }
+   let Some(path) = find_theme_file(name, extra_dir) else {
+      return Err(match source {
+         Some((cfg_path, line)) => cfg_err(cfg_path, line, format!("theme `{name}` not found")),
+         None => {
+            Error::CliValue {
+               flag:   "--theme",
+               detail: format!("theme `{name}` not found"),
+            }
+         },
+      });
+   };
+   load_theme_file(&path)
+}
+
+fn find_theme_file(name: &str, extra_dir: Option<&Path>) -> Option<PathBuf> {
+   if Path::new(name).is_file() {
+      return Some(PathBuf::from(name));
+   }
+   let mut dirs: Vec<PathBuf> = extra_dir.map(Path::to_path_buf).into_iter().collect();
+   dirs.extend(config_base_dirs().into_iter().map(|dir| dir.join("themes")));
+   for dir in dirs {
+      for candidate in [
+         dir.join(format!("{name}.toml")),
+         dir.join(format!("{name}.theme")),
+         dir.join(name),
+      ] {
+         if candidate.is_file() {
+            return Some(candidate);
+         }
+      }
+   }
+   None
+}
+
+fn load_theme_file(path: &Path) -> Result<Theme> {
    let content = fs::read_to_string(path).map_err(|cause| {
       Error::ConfigFile {
-         action: "read config file",
+         action: "read theme file",
          path: path.to_path_buf(),
          cause,
       }
    })?;
-   parse_config(path, &content)
+   let mut resolved = Theme::ansi();
+   for (index, raw_line) in content.lines().enumerate() {
+      let line_num = index + 1;
+      let line = strip_comment(raw_line).trim();
+      if line.is_empty() || line.starts_with('[') {
+         continue;
+      }
+      let Some((raw_key, raw_val)) = line.split_once('=') else {
+         return Err(cfg_err(path, line_num, "expected `key = \"color\"`"));
+      };
+      let key_trim = raw_key.trim();
+      let is_btop = key_trim.starts_with("theme[");
+      let key = key_trim
+         .strip_prefix("theme[")
+         .and_then(|rest| rest.strip_suffix(']'))
+         .unwrap_or(key_trim);
+      let val_trim = raw_val.trim();
+      let val = val_trim
+         .strip_prefix('"')
+         .and_then(|rest| rest.split('"').next())
+         .unwrap_or(val_trim);
+      if val.is_empty() {
+         continue;
+      }
+      if is_btop {
+         if let Some(color) = theme::parse_color(val) {
+            let _ = resolved.set_slot(key, color);
+         }
+      } else {
+         apply_theme_entry(&mut resolved, path, line_num, key, val)?;
+      }
+   }
+   Ok(resolved)
 }
 
-fn try_read_config_file(path: &Path) -> Result<Option<FileConfig>> {
-   fs::read_to_string(path).map_or(Ok(None), |content| parse_config(path, &content).map(Some))
-}
-
-fn parse_config(path: &Path, content: &str) -> Result<FileConfig> {
-   let mut parser = TomlParser::new(path, content)?;
-   parser.parse_document()
+fn apply_theme_entry(
+   target: &mut Theme,
+   path: &Path,
+   line: usize,
+   key: &str,
+   raw_color: &str,
+) -> Result<()> {
+   let Some(color) = theme::parse_color(raw_color) else {
+      return Err(cfg_err(
+         path,
+         line,
+         format!("invalid color `{raw_color}` for `{key}`"),
+      ));
+   };
+   if !target.set_slot(key, color) {
+      return Err(cfg_err(path, line, format!("unknown theme key `{key}`")));
+   }
+   Ok(())
 }
 
 fn resolve_interval(cli: &Cli, file_config: Option<&FileConfig>) -> Result<Duration> {
-   if let Some(milliseconds) = cli.interval_ms {
-      if milliseconds < MIN_INTERVAL_MS {
+   if let Some(ms) = cli.interval_ms {
+      if ms < MIN_INTERVAL_MS {
          return Err(Error::CliValue {
             flag:   "--interval-ms",
-            detail: format!("must be at least {MIN_INTERVAL_MS} ms, got {milliseconds}"),
+            detail: format!("must be at least {MIN_INTERVAL_MS} ms, got {ms}"),
          });
       }
-      return Ok(Duration::from_millis(milliseconds));
+      return Ok(Duration::from_millis(ms));
    }
-   let Some(config) = file_config else {
-      return Ok(Duration::from_millis(DEFAULT_INTERVAL_MS));
-   };
-   let Some(located) = config.interval_ms else {
-      return Ok(Duration::from_millis(DEFAULT_INTERVAL_MS));
-   };
-   let milliseconds = located.value;
-   if milliseconds < MIN_INTERVAL_MS {
-      return Err(Error::ConfigParse {
-         path:   config.path.clone(),
-         line:   located.line,
-         detail: format!("interval_ms must be at least {MIN_INTERVAL_MS} ms, got {milliseconds}"),
-      });
+   if let Some(cfg) = file_config
+      && let Some((ms, line)) = cfg.interval_ms
+   {
+      if ms < MIN_INTERVAL_MS {
+         return Err(cfg_err(
+            &cfg.path,
+            line,
+            format!("interval_ms must be at least {MIN_INTERVAL_MS} ms, got {ms}"),
+         ));
+      }
+      return Ok(Duration::from_millis(ms));
    }
-   Ok(Duration::from_millis(milliseconds))
-}
-
-fn cli_host_specs(cli: &Cli, transport: TransportKind) -> Vec<HostSpec> {
-   let mut hosts = Vec::with_capacity(cli.hosts.len());
-   for argument in &cli.hosts {
-      hosts.push(parse_host_argument(argument, transport));
-   }
-   hosts
+   Ok(Duration::from_millis(DEFAULT_INTERVAL_MS))
 }
 
 fn parse_host_argument(argument: &str, transport: TransportKind) -> HostSpec {
    let (name, target) = match argument.split_once('=') {
-      Some((alias, ssh_target)) if !alias.is_empty() => (alias, non_empty_string(ssh_target)),
+      Some((alias, ssh_target)) if !alias.is_empty() => {
+         (
+            alias,
+            (!ssh_target.is_empty()).then(|| ssh_target.to_owned()),
+         )
+      },
       _ => (argument, None),
    };
-   HostSpec {
-      name: name.to_owned(),
-      target,
-      ssh_args: Vec::new(),
-      label: None,
-      arch_hint: None,
-      hidden: false,
-      is_local: false,
-      transport,
-   }
-}
-
-fn host_entry_to_spec(entry: HostEntry, default_transport: TransportKind) -> HostSpec {
-   HostSpec {
-      name:      entry.name,
-      target:    entry.target,
-      ssh_args:  entry.ssh_args,
-      label:     entry.label,
-      arch_hint: entry.arch_hint,
-      hidden:    entry.hidden,
-      is_local:  false,
-      transport: entry.transport.unwrap_or(default_transport),
-   }
+   let mut spec = HostSpec::new(name.to_owned(), transport);
+   spec.target = target;
+   spec
 }
 
 fn apply_local_fast_path(hosts: &mut [HostSpec], enabled: bool) {
@@ -623,66 +677,63 @@ fn apply_local_fast_path(hosts: &mut [HostSpec], enabled: bool) {
    }
    let local_hostname = detect_local_hostname();
    for host in hosts {
-      if host.ssh_args.is_empty() && is_local_target(host.ssh_target(), local_hostname.as_deref()) {
+      let target = host.ssh_target();
+      let is_local = target.eq_ignore_ascii_case("localhost")
+         || target == "127.0.0.1"
+         || target == "::1"
+         || local_hostname
+            .as_deref()
+            .is_some_and(|hostname| target.eq_ignore_ascii_case(hostname));
+      if host.ssh_args.is_empty() && is_local {
          host.is_local = true;
       }
    }
 }
 
 fn detect_local_hostname() -> Option<String> {
-   for path in [
-      Path::new("/proc/sys/kernel/hostname"),
-      Path::new("/etc/hostname"),
-   ] {
+   let short = |raw: &str| {
+      let head = raw.trim().split('.').next()?;
+      (!head.is_empty()).then(|| head.to_owned())
+   };
+   for path in ["/proc/sys/kernel/hostname", "/etc/hostname"] {
       if let Ok(content) = fs::read_to_string(path)
-         && let Some(hostname) = short_hostname(&content)
+         && let Some(hostname) = short(&content)
       {
          return Some(hostname);
       }
    }
    if let Ok(value) = env::var("HOSTNAME")
-      && let Some(hostname) = short_hostname(&value)
+      && let Some(hostname) = short(&value)
    {
       return Some(hostname);
    }
-   uname_hostname()
-}
-
-fn uname_hostname() -> Option<String> {
    let output = Command::new("uname").arg("-n").output().ok()?;
-   if !output.status.success() {
-      return None;
-   }
-   let content = String::from_utf8(output.stdout).ok()?;
-   short_hostname(&content)
+   let text = output
+      .status
+      .success()
+      .then(|| String::from_utf8(output.stdout).ok())
+      .flatten()?;
+   short(&text)
 }
 
-fn short_hostname(raw: &str) -> Option<String> {
-   let trimmed = raw.trim();
-   let short = trimmed.split('.').next()?;
-   non_empty_string(short)
-}
-
-fn non_empty_string(value: &str) -> Option<String> {
-   if value.is_empty() {
-      return None;
-   }
-   Some(value.to_owned())
-}
-
-fn is_local_target(target: &str, local_hostname: Option<&str>) -> bool {
-   if target.eq_ignore_ascii_case("localhost") || target == "127.0.0.1" || target == "::1" {
-      return true;
-   }
-   local_hostname.is_some_and(|hostname| target.eq_ignore_ascii_case(hostname))
+struct SshBlock {
+   patterns: Vec<String>,
+   user:     Option<String>,
 }
 
 fn discover_ssh_hosts(cli: &Cli, transport: TransportKind) -> Vec<HostSpec> {
    let explicit = cli.ssh_config.is_some();
-   let mut queue = ssh_config_queue(cli);
-   let mut visited = HashSet::new();
-   let mut seen_names = HashSet::new();
-   let mut hosts = Vec::new();
+   let mut queue = VecDeque::new();
+   if let Some(ref path) = cli.ssh_config {
+      queue.push_back(path.clone());
+   } else {
+      queue.push_back(PathBuf::from("/etc/ssh/ssh_config"));
+      if let Some(home) = env::var_os("HOME") {
+         queue.push_back(PathBuf::from(home).join(".ssh").join("config"));
+      }
+   }
+
+   let (mut visited, mut seen_names, mut hosts) = (HashSet::new(), HashSet::new(), Vec::new());
    while let Some(path) = queue.pop_front() {
       if !visited.insert(path.clone()) {
          continue;
@@ -693,11 +744,10 @@ fn discover_ssh_hosts(cli: &Cli, transport: TransportKind) -> Vec<HostSpec> {
       let (blocks, includes) = parse_ssh_config(&content);
       for block in &blocks {
          for pattern in &block.patterns {
-            let Some(host) = ssh_pattern_host(pattern, block.user.as_deref(), explicit, transport)
-            else {
-               continue;
-            };
-            if seen_names.insert(host.name.to_lowercase()) {
+            if let Some(host) =
+               ssh_pattern_host(pattern, block.user.as_deref(), explicit, transport)
+               && seen_names.insert(host.name.to_lowercase())
+            {
                hosts.push(host);
             }
          }
@@ -709,41 +759,27 @@ fn discover_ssh_hosts(cli: &Cli, transport: TransportKind) -> Vec<HostSpec> {
    hosts
 }
 
-fn ssh_config_queue(cli: &Cli) -> VecDeque<PathBuf> {
-   let mut queue = VecDeque::new();
-   if let Some(path) = cli.ssh_config.as_ref() {
-      queue.push_back(path.clone());
-      return queue;
-   }
-   queue.push_back(PathBuf::from("/etc/ssh/ssh_config"));
-   if let Some(home) = env::var_os("HOME") {
-      queue.push_back(PathBuf::from(home).join(".ssh").join("config"));
-   }
-   queue
-}
-
 fn parse_ssh_config(content: &str) -> (Vec<SshBlock>, Vec<String>) {
-   let mut blocks = Vec::new();
-   let mut includes = Vec::new();
-   let mut global_user: Option<String> = None;
-   let mut current: Option<SshBlock> = None;
-   for raw_line in content.lines() {
-      let line = raw_line.trim();
-      if line.is_empty() || line.starts_with('#') {
-         continue;
-      }
-      let Some((keyword, rest)) = split_keyword(line) else {
+   let (mut blocks, mut includes) = (Vec::new(), Vec::new());
+   let (mut global_user, mut current): (Option<String>, Option<SshBlock>) = (None, None);
+   for line in content
+      .lines()
+      .map(str::trim)
+      .filter(|line| !line.is_empty() && !line.starts_with('#'))
+   {
+      let Some(split_at) = line.find(|ch: char| ch.is_whitespace() || ch == '=') else {
          continue;
       };
+      let (keyword, trailing) = line.split_at(split_at);
+      let rest = trailing.trim_start_matches([' ', '\t', '=']);
       match keyword.to_ascii_lowercase().as_str() {
          "host" => {
             if let Some(block) = current.take() {
                blocks.push(block);
             }
-            let patterns = rest.split_whitespace().map(str::to_owned).collect();
             current = Some(SshBlock {
-               patterns,
-               user: global_user.clone(),
+               patterns: rest.split_whitespace().map(str::to_owned).collect(),
+               user:     global_user.clone(),
             });
          },
          "user" => {
@@ -770,265 +806,90 @@ fn parse_ssh_config(content: &str) -> (Vec<SshBlock>, Vec<String>) {
    (blocks, includes)
 }
 
-fn split_keyword(line: &str) -> Option<(&str, &str)> {
-   let split_at = line.find(|character: char| character.is_whitespace() || character == '=')?;
-   let (keyword, trailing) = line.split_at(split_at);
-   let rest = trailing.trim_start_matches([' ', '\t', '=']);
-   Some((keyword, rest))
-}
-
 fn ssh_pattern_host(
    pattern: &str,
    user: Option<&str>,
    explicit: bool,
    transport: TransportKind,
 ) -> Option<HostSpec> {
-   if pattern.contains('*')
-      || pattern.contains('?')
-      || pattern.contains('/')
-      || pattern.starts_with('!')
-      || pattern.starts_with('.')
-   {
-      return None;
-   }
-   if IGNORED_SSH_HOSTS
+   let skip = pattern.contains(['*', '?', '/'])
+      || pattern.starts_with(['!', '.'])
+      || IGNORED_SSH_HOSTS
+         .iter()
+         .any(|ignored| pattern.eq_ignore_ascii_case(ignored))
+      || user.is_some_and(|name| name.eq_ignore_ascii_case("git"))
+      || (!explicit
+         && (pattern.starts_with("cfarm")
+            || pattern.starts_with("review-ssh.")
+            || pattern.parse::<IpAddr>().is_ok()));
+   (!skip).then(|| HostSpec::new(pattern.to_owned(), transport))
+}
+
+fn is_excluded(name: &str, patterns: &[String]) -> bool {
+   let lowered = name.to_lowercase();
+   patterns
       .iter()
-      .any(|ignored| pattern.eq_ignore_ascii_case(ignored))
-   {
-      return None;
-   }
-   if user.is_some_and(|name| name.eq_ignore_ascii_case("git")) {
-      return None;
-   }
-   if !explicit && (pattern.starts_with("cfarm") || pattern.starts_with("review-ssh.")) {
-      return None;
-   }
-   Some(HostSpec {
-      name: pattern.to_owned(),
-      target: None,
-      ssh_args: Vec::new(),
-      label: None,
-      arch_hint: None,
-      hidden: false,
-      is_local: false,
-      transport,
-   })
+      .any(|pattern| wildcard_match(&pattern.to_lowercase(), &lowered))
 }
 
 fn expand_include(base_file: &Path, pattern: &str) -> Vec<PathBuf> {
-   let expanded = expand_home(pattern);
-   let candidate = if Path::new(&expanded).is_absolute() {
-      PathBuf::from(expanded)
+   let expanded = pattern
+      .strip_prefix("~/")
+      .and_then(|rest| env::var_os("HOME").map(|home| PathBuf::from(home).join(rest)))
+      .unwrap_or_else(|| PathBuf::from(pattern));
+   let candidate = if expanded.is_absolute() {
+      expanded
    } else {
-      let base_dir = base_file.parent().unwrap_or_else(|| Path::new(""));
-      base_dir.join(expanded)
+      base_file
+         .parent()
+         .unwrap_or_else(|| Path::new(""))
+         .join(expanded)
    };
    let Some(file_name) = candidate.file_name().and_then(|name| name.to_str()) else {
       return vec![candidate];
    };
-   if !file_name.contains('*') && !file_name.contains('?') {
+   if !file_name.contains(['*', '?']) {
       return vec![candidate];
    }
-   let Some(directory) = candidate.parent() else {
+   let Some(dir) = candidate.parent() else {
       return vec![candidate];
    };
-   let Ok(entries) = fs::read_dir(directory) else {
+   let Ok(entries) = fs::read_dir(dir) else {
       return Vec::new();
    };
-   let mut matches = Vec::new();
-   for entry in entries.flatten() {
-      let entry_name = entry.file_name();
-      let Some(name) = entry_name.to_str() else {
-         continue;
-      };
-      if wildcard_match(file_name, name) {
-         matches.push(entry.path());
-      }
-   }
-   matches
-}
-
-fn expand_home(pattern: &str) -> String {
-   let Some(rest) = pattern.strip_prefix("~/") else {
-      return pattern.to_owned();
-   };
-   let Some(home) = env::var_os("HOME") else {
-      return pattern.to_owned();
-   };
-   let home_path = PathBuf::from(home);
-   home_path.join(rest).to_string_lossy().into_owned()
+   entries
+      .flatten()
+      .filter(|entry| {
+         entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| wildcard_match(file_name, name))
+      })
+      .map(|entry| entry.path())
+      .collect()
 }
 
 fn wildcard_match(pattern: &str, name: &str) -> bool {
-   let pattern_chars: Vec<char> = pattern.chars().collect();
-   let name_chars: Vec<char> = name.chars().collect();
-   let mut pattern_index = 0;
-   let mut name_index = 0;
-   let mut star_index: Option<usize> = None;
-   let mut star_name_index = 0;
-   while name_index < name_chars.len() {
-      let pattern_char = pattern_chars.get(pattern_index);
-      let name_char = name_chars[name_index];
-      if pattern_char == Some(&'?') || pattern_char == Some(&name_char) {
-         pattern_index += 1;
-         name_index += 1;
-      } else if pattern_char == Some(&'*') {
-         star_index = Some(pattern_index);
-         pattern_index += 1;
-         star_name_index = name_index;
-      } else if let Some(star) = star_index {
-         pattern_index = star + 1;
-         star_name_index += 1;
-         name_index = star_name_index;
+   let (pat, txt): (Vec<char>, Vec<char>) = (pattern.chars().collect(), name.chars().collect());
+   let (mut pat_idx, mut txt_idx, mut star_idx, mut star_txt) = (0_usize, 0_usize, None, 0_usize);
+   while txt_idx < txt.len() {
+      if pat.get(pat_idx) == Some(&'?') || pat.get(pat_idx) == Some(&txt[txt_idx]) {
+         pat_idx += 1;
+         txt_idx += 1;
+      } else if pat.get(pat_idx) == Some(&'*') {
+         star_idx = Some(pat_idx);
+         pat_idx += 1;
+         star_txt = txt_idx;
+      } else if let Some(star) = star_idx {
+         pat_idx = star + 1;
+         star_txt += 1;
+         txt_idx = star_txt;
       } else {
          return false;
       }
    }
-   while pattern_chars.get(pattern_index) == Some(&'*') {
-      pattern_index += 1;
+   while pat.get(pat_idx) == Some(&'*') {
+      pat_idx += 1;
    }
-   pattern_index == pattern_chars.len()
-}
-
-fn lex_config(path: &Path, content: &str) -> Result<Vec<Lexeme>> {
-   let mut cursor = Cursor::new(path, content);
-   let mut lexemes = Vec::new();
-   while let Some(character) = cursor.peek() {
-      let line = cursor.line;
-      match character {
-         ' ' | '\t' | '\r' => {
-            let _ = cursor.bump();
-         },
-         '#' => skip_comment(&mut cursor),
-         '\n' => {
-            let _ = cursor.bump();
-            lexemes.push(Lexeme {
-               line,
-               kind: TokenKind::Newline,
-            });
-         },
-         '"' => {
-            let value = parse_basic_string(&mut cursor)?;
-            lexemes.push(Lexeme {
-               line,
-               kind: TokenKind::Str(value),
-            });
-         },
-         '\'' => {
-            let value = parse_literal_string(&mut cursor)?;
-            lexemes.push(Lexeme {
-               line,
-               kind: TokenKind::Str(value),
-            });
-         },
-         '[' => {
-            let _ = cursor.bump();
-            lexemes.push(Lexeme {
-               line,
-               kind: TokenKind::LeftBracket,
-            });
-         },
-         ']' => {
-            let _ = cursor.bump();
-            lexemes.push(Lexeme {
-               line,
-               kind: TokenKind::RightBracket,
-            });
-         },
-         '=' => {
-            let _ = cursor.bump();
-            lexemes.push(Lexeme {
-               line,
-               kind: TokenKind::Assign,
-            });
-         },
-         ',' => {
-            let _ = cursor.bump();
-            lexemes.push(Lexeme {
-               line,
-               kind: TokenKind::Comma,
-            });
-         },
-         _ => {
-            let word = parse_bare_word(&mut cursor)?;
-            lexemes.push(Lexeme {
-               line,
-               kind: TokenKind::Bare(word),
-            });
-         },
-      }
-   }
-   Ok(lexemes)
-}
-
-fn skip_comment(cursor: &mut Cursor<'_>) {
-   while let Some(character) = cursor.peek() {
-      if character == '\n' {
-         return;
-      }
-      let _ = cursor.bump();
-   }
-}
-
-fn parse_bare_word(cursor: &mut Cursor<'_>) -> Result<String> {
-   let Some(first) = cursor.peek() else {
-      return Err(cursor.error("expected a value"));
-   };
-   if !is_bare_character(first) {
-      return Err(cursor.error(format!("unexpected character `{first}`")));
-   }
-   let mut word = String::new();
-   while let Some(character) = cursor.peek() {
-      if !is_bare_character(character) {
-         break;
-      }
-      word.push(character);
-      let _ = cursor.bump();
-   }
-   Ok(word)
-}
-
-const fn is_bare_character(character: char) -> bool {
-   character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
-}
-
-fn parse_basic_string(cursor: &mut Cursor<'_>) -> Result<String> {
-   let _ = cursor.bump();
-   let mut value = String::new();
-   loop {
-      match cursor.bump() {
-         Some('"') => return Ok(value),
-         Some('\\') => {
-            let escaped = cursor
-               .bump()
-               .ok_or_else(|| cursor.error("unterminated escape sequence"))?;
-            let character = match escaped {
-               '"' => '"',
-               '\\' => '\\',
-               'n' => '\n',
-               't' => '\t',
-               other => {
-                  return Err(cursor.error(format!("invalid escape sequence `\\{other}`")));
-               },
-            };
-            value.push(character);
-         },
-         Some('\n') => return Err(cursor.error("newline in basic string")),
-         Some(character) => value.push(character),
-         None => return Err(cursor.error("unterminated string")),
-      }
-   }
-}
-
-fn parse_literal_string(cursor: &mut Cursor<'_>) -> Result<String> {
-   let _ = cursor.bump();
-   let mut value = String::new();
-   loop {
-      match cursor.bump() {
-         Some('\'') => return Ok(value),
-         Some('\n') => return Err(cursor.error("newline in literal string")),
-         Some(character) => value.push(character),
-         None => return Err(cursor.error("unterminated literal string")),
-      }
-   }
+   pat_idx == pat.len()
 }
