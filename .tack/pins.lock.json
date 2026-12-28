@@ -1,0 +1,22 @@
+{
+  "$declared": {
+    "fenix": "github:nix-community/fenix",
+    "nixpkgs": "github:nixos/nixpkgs/nixpkgs-unstable"
+  },
+  "fenix": {
+    "type": "github",
+    "owner": "nix-community",
+    "repo": "fenix",
+    "rev": "5161c3b5239da76a876135d51ff91281daffd78e",
+    "narHash": "sha256-ikO+WgHkuOGeBH8gJMUt4zbkhkRMIyEHEPSQOSkz+4M=",
+    "lastModified": 1794055457
+  },
+  "nixpkgs": {
+    "type": "github",
+    "owner": "nixos",
+    "repo": "nixpkgs",
+    "rev": "4fe25e12eb9f4c744966dd3de5a05246cf098601",
+    "narHash": "sha256-WrSODdZFVIs/Hh2NzC0bY+ROByi0bATg8WfePX8dPj8=",
+    "lastModified": 1793977579
+  }
+}
