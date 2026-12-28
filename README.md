@@ -7,7 +7,9 @@ Native multi-host system monitor over plain `ssh` (or opt-in `qsh` / quicsh). No
 ```sh
 swarm                         # load from config file or SSH config
 swarm host1 host2 host3       # monitor specific hosts
-swarm --qsh                   # use quicsh (`qsh` subprocess, or in-process with `--features quicsh`)
+swarm --qsh                   # use quicsh (with automatic ssh fallback for SSH-only hosts)
+swarm --qsh --hide-offline    # hide offline hosts (toggle live with `o`)
+swarm --theme /etc/btop/themes/rose-pine.theme
 swarm -c ~/.config/swarm/config.toml -i 1000
 ```
 
@@ -26,8 +28,10 @@ Checked in order: `--config`, `$SWARM_CONFIG`, `$XDG_CONFIG_HOME/swarm/config.to
 ```toml
 interval_ms = 1000
 show_hidden = false
+hide_offline = false
 local_fast_path = true
-transport = "ssh" # or "qsh"
+transport = "ssh" # or "qsh" (automatically falls back to ssh per host)
+exclude = ["old-box", "win-*"] # filter auto-discovered SSH hosts when [[hosts]] is omitted
 
 [[hosts]]
 name = "derecho"
@@ -41,7 +45,29 @@ arch = "x86_64-linux"
 transport = "qsh"
 ```
 
+## Theming
+
+By default `swarm` uses the terminal's native ANSI 16-color palette and transparent background (`theme = "ansi"`), and automatically disables color when `NO_COLOR` is set.
+
+You can select a theme file via `--theme <name>` (`SWARM_THEME`) and `--themes-dir <dir>` (`SWARM_THEMES_DIR`), or configure colors inline in `config.toml`. Both `swarm` `.toml` themes and `btop` `.theme` files are supported (searched in `--themes-dir`, `$XDG_CONFIG_HOME/swarm/themes`, `~/.config/swarm/themes`, and `/etc/swarm/themes`).
+
+```toml
+theme = "ansi" # or "mono", a theme name, or a direct file path
+
+[theme]
+accent = "magenta"     # ANSI name, 0..255 index, or "#rrggbb"
+border_cpu = "magenta"
+border_mem = "green"
+border_net = "cyan"
+border_proc = "blue"
+cpu_start = "green"
+cpu_mid = "yellow"
+cpu_end = "red"
+```
+
 ## Keybinds & Mouse
 
-- Overview: `j`/`k`/scroll move, `Enter`/click open detail (online hosts only), `s`/`S` sort/reverse, `/` filter, `h` toggle hidden, `r`/`R` retry selected/all, `Space` pause, `?` help, `q` quit
-- Detail: `Esc`/`Backspace` back, `[`/`]`/`H`/`L`/click arrows switch reachable host, `1`-`4`/click pills toggle CPU/Mem/Net/Proc boxes, `j`/`k`/scroll process list, `s`/`S` sort procs, `t` tree view, `/` filter procs, `Enter`/click inspect process + CWD
+- Global: `q`/`Ctrl-c` quit, `Space` pause, `-`/`+`/click pills adjust poll interval by 100ms (100ms..60s), `R` reconnect all, `?` help
+- Overview: `j`/`k`/scroll move, `Enter`/click open detail (online hosts only), `P` fleet-wide process view, `p` pin host, `!` interactive shell jump, `Left`/`Right`/`s`/`S` sort/reverse, `/`/`f` filter, `o` toggle offline, `h` toggle hidden, `r` retry selected
+- Fleet Procs: `Esc`/`Backspace` back, `Enter`/click jump to host detail + inspect PID, `!` shell on process host, `j`/`k`/scroll move, `Left`/`Right`/`h`/`l`/`s`/`S` sort/reverse, `c` toggle CPU% scale (100% total / per-core), `/`/`f` filter across host/cmd/user/pid
+- Detail: `Esc`/`Backspace` back, `[`/`]`/`H`/`L`/click arrows switch reachable host, `1`-`4`/click pills toggle CPU/Mem/Net/Proc boxes, `n`/`N`/click badge cycle network interface, `!` interactive shell jump, `j`/`k`/scroll process list, `Left`/`Right`/`h`/`l`/`s`/`S` sort/reverse procs, `t`/`e` tree view, `c` toggle CPU% scale (100% total / per-core), `/`/`f` filter procs, `Enter`/click inspect process + CWD
