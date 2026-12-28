@@ -1,12 +1,43 @@
 use std::{
+   collections::{
+      HashMap,
+      VecDeque,
+   },
    fmt,
-   ops::Index,
-   time::Instant,
+   time::{
+      Duration,
+      Instant,
+   },
 };
 
 pub type HostId = usize;
 
-pub const HISTORY_LEN: usize = 180;
+pub const HISTORY_LEN: usize = 600;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ProcCpuScale {
+   #[default]
+   Normalized,
+   PerCore,
+}
+
+impl ProcCpuScale {
+   #[must_use]
+   pub const fn toggled(self) -> Self {
+      match self {
+         Self::Normalized => Self::PerCore,
+         Self::PerCore => Self::Normalized,
+      }
+   }
+
+   #[must_use]
+   pub fn divisor(self, cpu_cores: usize) -> u32 {
+      match self {
+         Self::Normalized => u32::try_from(cpu_cores).unwrap_or(1).max(1),
+         Self::PerCore => 1,
+      }
+   }
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum TransportKind {
@@ -38,13 +69,28 @@ pub struct HostSpec {
 
 impl HostSpec {
    #[must_use]
+   pub const fn new(name: String, transport: TransportKind) -> Self {
+      Self {
+         name,
+         target: None,
+         ssh_args: Vec::new(),
+         label: None,
+         arch_hint: None,
+         hidden: false,
+         is_local: false,
+         transport,
+      }
+   }
+
+   #[must_use]
    pub fn ssh_target(&self) -> &str {
       self.target.as_deref().unwrap_or(&self.name)
    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum OsKind {
+   #[default]
    Linux,
    Darwin,
 }
@@ -84,14 +130,9 @@ impl ConnectionState {
          Self::Offline(_) => 4,
       }
    }
-
-   #[must_use]
-   pub const fn is_online(&self) -> bool {
-      matches!(*self, Self::Online)
-   }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HostInfo {
    pub os:              OsKind,
    pub arch:            String,
@@ -195,6 +236,8 @@ pub struct RawNetDev {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawDiskDev {
    pub name:        String,
+   pub label:       Option<String>,
+   pub model:       Option<String>,
    pub read_bytes:  u64,
    pub write_bytes: u64,
    pub io_ms:       u64,
@@ -279,17 +322,18 @@ pub struct RawProc {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawFrame {
-   pub seq:         u64,
-   pub received_at: Instant,
-   pub cpu:         Option<RawCpuSample>,
-   pub mem:         Option<RawMemSample>,
-   pub load:        Option<RawLoadAvg>,
-   pub net:         Vec<RawNetDev>,
-   pub disks:       Vec<RawDiskDev>,
-   pub mounts:      Vec<RawMount>,
-   pub sensors:     Vec<RawSensor>,
-   pub gpus:        Vec<RawGpu>,
-   pub procs:       Vec<RawProc>,
+   pub seq:          u64,
+   pub received_at:  Instant,
+   pub cpu:          Option<RawCpuSample>,
+   pub cpu_freq_khz: Option<u64>,
+   pub mem:          Option<RawMemSample>,
+   pub load:         Option<RawLoadAvg>,
+   pub net:          Vec<RawNetDev>,
+   pub disks:        Vec<RawDiskDev>,
+   pub mounts:       Vec<RawMount>,
+   pub sensors:      Vec<RawSensor>,
+   pub gpus:         Vec<RawGpu>,
+   pub procs:        Vec<RawProc>,
 }
 
 /// CPU percentages in tenths of a percent (`0..=1000`).
@@ -309,6 +353,7 @@ pub struct MemMetrics {
    pub total_bytes:      u64,
    pub used_bytes:       u64,
    pub available_bytes:  u64,
+   pub free_bytes:       u64,
    pub cached_bytes:     u64,
    pub buffers_bytes:    u64,
    pub swap_total_bytes: u64,
@@ -329,6 +374,8 @@ pub struct NetInterfaceRate {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiskIoRate {
    pub name:                String,
+   pub label:               Option<String>,
+   pub model:               Option<String>,
    pub read_bytes_per_sec:  u64,
    pub write_bytes_per_sec: u64,
    /// Device busy time in tenths of a percent (`0..=1000`).
@@ -340,11 +387,14 @@ pub struct HostSnapshot {
    pub cpu_total:            CpuBreakdown,
    /// Per-core utilization in tenths of a percent (`0..=1000`).
    pub cpu_cores_tenths:     Vec<u16>,
+   pub cpu_freq_khz:         Option<u64>,
    pub mem:                  MemMetrics,
    pub load:                 RawLoadAvg,
    pub net:                  Vec<NetInterfaceRate>,
    pub net_total_rx_bps:     u64,
    pub net_total_tx_bps:     u64,
+   pub net_total_rx_bytes:   u64,
+   pub net_total_tx_bytes:   u64,
    pub disks:                Vec<DiskIoRate>,
    pub disk_total_read_bps:  u64,
    pub disk_total_write_bps: u64,
@@ -357,164 +407,81 @@ pub struct HostSnapshot {
 }
 
 #[derive(Debug, Clone)]
-pub struct RingBuf<T, const CAP: usize> {
-   data: [T; CAP],
-   head: usize,
-   len:  usize,
-}
+pub struct RingBuf<T, const CAP: usize>(VecDeque<T>);
 
-impl<T: Copy + Default, const CAP: usize> Default for RingBuf<T, CAP> {
+impl<T, const CAP: usize> Default for RingBuf<T, CAP> {
    fn default() -> Self {
       Self::new()
    }
 }
 
-impl<T: Copy + Default, const CAP: usize> RingBuf<T, CAP> {
+impl<T, const CAP: usize> RingBuf<T, CAP> {
    #[must_use]
    pub fn new() -> Self {
-      Self {
-         data: [T::default(); CAP],
-         head: 0,
-         len:  0,
-      }
+      Self(VecDeque::with_capacity(CAP))
    }
 
-   #[must_use]
-   pub const fn len(&self) -> usize {
-      self.len
-   }
-
-   #[must_use]
-   pub const fn is_empty(&self) -> bool {
-      self.len == 0
-   }
-
-   pub const fn push(&mut self, value: T) {
+   pub fn push(&mut self, value: T) {
       if CAP == 0 {
          return;
       }
-      self.data[self.head] = value;
-      let next_head = self.head + 1;
-      self.head = if next_head == CAP { 0 } else { next_head };
-      if self.len < CAP {
-         self.len += 1;
+      if self.0.len() == CAP {
+         let _ = self.0.pop_front();
       }
+      self.0.push_back(value);
    }
+}
 
+impl<T, const CAP: usize> RingBuf<T, CAP>
+where
+   T: Copy,
+{
    #[must_use]
-   pub const fn latest(&self) -> Option<T> {
-      if self.len == 0 {
-         return None;
-      }
-      let last_idx = if self.head == 0 {
-         CAP - 1
-      } else {
-         self.head - 1
-      };
-      Some(self.data[last_idx])
-   }
-
-   #[must_use]
-   pub const fn iter(&self) -> RingBufIter<'_, T, CAP> {
-      let start = if self.len < CAP { 0 } else { self.head };
-      RingBufIter {
-         buf:       self,
-         cursor:    start,
-         remaining: self.len,
-      }
+   pub fn to_vec(&self) -> Vec<T> {
+      self.0.iter().copied().collect()
    }
 }
 
-impl<'buf, T: Copy + Default, const CAP: usize> IntoIterator for &'buf RingBuf<T, CAP> {
-   type IntoIter = RingBufIter<'buf, T, CAP>;
-   type Item = T;
-
-   fn into_iter(self) -> Self::IntoIter {
-      self.iter()
-   }
-}
-
-impl<T: Copy + Default, const CAP: usize> Index<usize> for RingBuf<T, CAP> {
-   type Output = T;
-
-   fn index(&self, index: usize) -> &Self::Output {
-      let start = if self.len < CAP { 0 } else { self.head };
-      let raw_idx = start + index;
-      let wrapped = if raw_idx >= CAP {
-         raw_idx - CAP
-      } else {
-         raw_idx
-      };
-      &self.data[wrapped]
-   }
-}
-
-pub struct RingBufIter<'buf, T, const CAP: usize> {
-   buf:       &'buf RingBuf<T, CAP>,
-   cursor:    usize,
-   remaining: usize,
-}
-
-impl<T: Copy, const CAP: usize> Iterator for RingBufIter<'_, T, CAP> {
-   type Item = T;
-
-   fn next(&mut self) -> Option<Self::Item> {
-      if self.remaining == 0 {
-         return None;
-      }
-      let item = self.buf.data[self.cursor];
-      let next_cursor = self.cursor + 1;
-      self.cursor = if next_cursor == CAP { 0 } else { next_cursor };
-      self.remaining -= 1;
-      Some(item)
-   }
-
-   fn size_hint(&self) -> (usize, Option<usize>) {
-      (self.remaining, Some(self.remaining))
-   }
-}
-
-impl<T: Copy, const CAP: usize> ExactSizeIterator for RingBufIter<'_, T, CAP> {}
+pub const MINI_HISTORY_LEN: usize = 24;
 
 #[derive(Debug, Clone, Default)]
 pub struct HostHistory {
-   pub cpu_tenths:     RingBuf<u16, HISTORY_LEN>,
-   pub mem_tenths:     RingBuf<u16, HISTORY_LEN>,
-   pub net_rx_bps:     RingBuf<u64, HISTORY_LEN>,
-   pub net_tx_bps:     RingBuf<u64, HISTORY_LEN>,
-   pub disk_read_bps:  RingBuf<u64, HISTORY_LEN>,
-   pub disk_write_bps: RingBuf<u64, HISTORY_LEN>,
-   pub gpu_tenths:     RingBuf<u16, HISTORY_LEN>,
+   pub cpu_tenths:        RingBuf<u16, HISTORY_LEN>,
+   pub core_tenths:       Vec<RingBuf<u16, MINI_HISTORY_LEN>>,
+   pub mem_tenths:        RingBuf<u16, HISTORY_LEN>,
+   pub mem_avail_tenths:  RingBuf<u16, HISTORY_LEN>,
+   pub mem_cached_tenths: RingBuf<u16, HISTORY_LEN>,
+   pub mem_free_tenths:   RingBuf<u16, HISTORY_LEN>,
+   pub mem_swap_tenths:   RingBuf<u16, HISTORY_LEN>,
+   pub net_rx_bps:        RingBuf<u64, HISTORY_LEN>,
+   pub net_tx_bps:        RingBuf<u64, HISTORY_LEN>,
+   pub net_iface_rx_bps:  HashMap<String, RingBuf<u64, HISTORY_LEN>>,
+   pub net_iface_tx_bps:  HashMap<String, RingBuf<u64, HISTORY_LEN>>,
+   pub disk_read_bps:     RingBuf<u64, HISTORY_LEN>,
+   pub disk_write_bps:    RingBuf<u64, HISTORY_LEN>,
+   pub gpu_tenths:        RingBuf<u16, HISTORY_LEN>,
 }
 
 #[derive(Debug, Clone)]
-pub enum HostEvent {
-   StateChanged {
-      host_id: HostId,
-      state:   ConnectionState,
-   },
-   Hello {
-      host_id: HostId,
-      info:    HostInfo,
-   },
-   Frame {
-      host_id: HostId,
-      frame:   Box<RawFrame>,
-   },
-   ProcCwd {
-      host_id: HostId,
-      pid:     u32,
-      cwd:     Option<String>,
-   },
-   Rtt {
-      host_id:    HostId,
-      rtt_micros: u32,
-   },
+pub struct HostEvent {
+   pub host_id: HostId,
+   pub kind:    HostEventKind,
+}
+
+#[derive(Debug, Clone)]
+pub enum HostEventKind {
+   StateChanged(ConnectionState),
+   Hello(HostInfo),
+   Frame(Box<RawFrame>),
+   ProcCwd { pid: u32, cwd: Option<String> },
+   Rtt(u32),
+   TransportChanged(TransportKind),
 }
 
 #[derive(Debug, Clone)]
 pub enum HostCommand {
    Reconnect,
+   SetInterval(Duration),
    FetchProcCwd { pid: u32, os: OsKind },
    Shutdown,
 }
@@ -532,35 +499,60 @@ pub enum HostSortKey {
    Temp,
 }
 
-impl HostSortKey {
-   #[must_use]
-   pub const fn next(self) -> Self {
-      match self {
-         Self::Name => Self::Cpu,
-         Self::Cpu => Self::Memory,
-         Self::Memory => Self::Load,
-         Self::Load => Self::Net,
-         Self::Net => Self::Disk,
-         Self::Disk => Self::Temp,
-         Self::Temp => Self::Status,
-         Self::Status => Self::Name,
-      }
-   }
+macro_rules! impl_sort_key {
+   ($ty:ident, [$(($variant:ident, $label:literal)),+ $(,)?]) => {
+      impl $ty {
+         const ORDER: &'static [Self] = &[$(Self::$variant),+];
 
-   #[must_use]
-   pub const fn label(self) -> &'static str {
-      match self {
-         Self::Name => "name",
-         Self::Status => "status",
-         Self::Cpu => "cpu",
-         Self::Memory => "mem",
-         Self::Load => "load",
-         Self::Net => "net",
-         Self::Disk => "disk",
-         Self::Temp => "temp",
+         #[must_use]
+         pub const fn next(self) -> Self {
+            Self::step(self, true)
+         }
+
+         #[must_use]
+         pub const fn prev(self) -> Self {
+            Self::step(self, false)
+         }
+
+         const fn step(self, forward: bool) -> Self {
+            let len = Self::ORDER.len();
+            let mut idx = 0;
+            while idx < len {
+               if Self::ORDER[idx] as u8 == self as u8 {
+                  let target = if forward {
+                     if idx + 1 == len { 0 } else { idx + 1 }
+                  } else if idx == 0 {
+                     len - 1
+                  } else {
+                     idx - 1
+                  };
+                  return Self::ORDER[target];
+               }
+               idx += 1;
+            }
+            Self::ORDER[0]
+         }
+
+         #[must_use]
+         pub const fn label(self) -> &'static str {
+            match self {
+               $(Self::$variant => $label,)+
+            }
+         }
       }
-   }
+   };
 }
+
+impl_sort_key!(HostSortKey, [
+   (Name, "name"),
+   (Cpu, "cpu"),
+   (Memory, "mem"),
+   (Load, "load"),
+   (Net, "net"),
+   (Disk, "disk"),
+   (Temp, "temp"),
+   (Status, "status"),
+]);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ProcSortKey {
@@ -573,31 +565,14 @@ pub enum ProcSortKey {
    Threads,
 }
 
-impl ProcSortKey {
-   #[must_use]
-   pub const fn next(self) -> Self {
-      match self {
-         Self::Cpu => Self::Memory,
-         Self::Memory => Self::Pid,
-         Self::Pid => Self::User,
-         Self::User => Self::Name,
-         Self::Name => Self::Threads,
-         Self::Threads => Self::Cpu,
-      }
-   }
-
-   #[must_use]
-   pub const fn label(self) -> &'static str {
-      match self {
-         Self::Cpu => "cpu",
-         Self::Memory => "mem",
-         Self::Pid => "pid",
-         Self::User => "user",
-         Self::Name => "name",
-         Self::Threads => "thr",
-      }
-   }
-}
+impl_sort_key!(ProcSortKey, [
+   (Cpu, "cpu"),
+   (Memory, "mem"),
+   (Pid, "pid"),
+   (User, "user"),
+   (Name, "name"),
+   (Threads, "thr"),
+]);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum DetailBox {

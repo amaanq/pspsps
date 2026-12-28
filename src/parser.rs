@@ -1,5 +1,14 @@
 use std::{
+   collections::HashMap,
+   fs,
+   hash::BuildHasher,
    mem,
+   path::Path,
+   process::Command,
+   sync::{
+      Mutex,
+      OnceLock,
+   },
    time::Instant,
 };
 
@@ -41,10 +50,12 @@ enum Section {
    #[default]
    None,
    Stat,
+   CpuFreq,
    Mem,
    Load,
    Net,
    Disk,
+   DiskLabels,
    Mounts,
    Sensors,
    Gpu,
@@ -53,82 +64,45 @@ enum Section {
    DarwinMem,
    DarwinNet,
    DarwinDisk,
-   ProcDarwin,
 }
 
-struct HelloFields {
-   os:              OsKind,
-   arch:            String,
-   hostname:        String,
-   cpu_cores:       usize,
-   mem_total_bytes: u64,
-   page_size:       u64,
-   boot_time_epoch: Option<u64>,
-}
+pub type DiskMeta = (Option<String>, Option<String>);
 
 #[derive(Default)]
 struct FrameParts {
-   cpu:     Option<RawCpuSample>,
-   mem:     Option<RawMemSample>,
-   load:    Option<RawLoadAvg>,
-   net:     Vec<RawNetDev>,
-   disks:   Vec<RawDiskDev>,
-   mounts:  Vec<RawMount>,
-   sensors: Vec<RawSensor>,
-   gpus:    Vec<RawGpu>,
-   procs:   Vec<RawProc>,
+   cpu:          Option<RawCpuSample>,
+   cpu_freq_khz: Option<u64>,
+   mem:          Option<RawMemSample>,
+   load:         Option<RawLoadAvg>,
+   net:          Vec<RawNetDev>,
+   disks:        Vec<RawDiskDev>,
+   disk_labels:  Option<HashMap<String, DiskMeta>>,
+   mounts:       Option<Vec<RawMount>>,
+   sensors:      Option<Vec<RawSensor>>,
+   gpus:         Option<Vec<RawGpu>>,
+   procs:        Option<Vec<RawProc>>,
 }
 
+#[derive(Default)]
 pub struct FrameDecoder {
-   state:          DecodeState,
-   hello:          HelloFields,
-   cpuinfo_text:   String,
-   seq:            u64,
-   section:        Section,
-   section_buffer: Vec<String>,
-   frame:          FrameParts,
-   page_size:      u64,
-   mem_total:      u64,
-}
-
-impl Default for FrameDecoder {
-   fn default() -> Self {
-      Self::new()
-   }
+   state:              DecodeState,
+   hello:              HostInfo,
+   cpuinfo_text:       String,
+   seq:                u64,
+   section:            Section,
+   section_buffer:     Vec<String>,
+   frame:              FrameParts,
+   cached_disk_labels: HashMap<String, DiskMeta>,
+   cached_mounts:      Vec<RawMount>,
+   cached_sensors:     Vec<RawSensor>,
+   cached_gpus:        Vec<RawGpu>,
+   cached_procs:       Vec<RawProc>,
 }
 
 impl FrameDecoder {
    #[must_use]
-   pub const fn new() -> Self {
-      Self {
-         state:          DecodeState::Idle,
-         hello:          HelloFields {
-            os:              OsKind::Linux,
-            arch:            String::new(),
-            hostname:        String::new(),
-            cpu_cores:       1,
-            mem_total_bytes: 0,
-            page_size:       0,
-            boot_time_epoch: None,
-         },
-         cpuinfo_text:   String::new(),
-         seq:            0,
-         section:        Section::None,
-         section_buffer: Vec::new(),
-         frame:          FrameParts {
-            cpu:     None,
-            mem:     None,
-            load:    None,
-            net:     Vec::new(),
-            disks:   Vec::new(),
-            mounts:  Vec::new(),
-            sensors: Vec::new(),
-            gpus:    Vec::new(),
-            procs:   Vec::new(),
-         },
-         page_size:      0,
-         mem_total:      0,
-      }
+   pub fn new() -> Self {
+      Self::default()
    }
 
    #[must_use]
@@ -141,9 +115,7 @@ impl FrameDecoder {
             self.cpuinfo_text.push_str(line);
             self.cpuinfo_text.push('\n');
          },
-         DecodeState::Frame => {
-            self.section_buffer.push(line.to_owned());
-         },
+         DecodeState::Frame => self.section_buffer.push(line.to_owned()),
          DecodeState::Idle | DecodeState::Hello => {},
       }
       None
@@ -153,85 +125,65 @@ impl FrameDecoder {
       if let Some(rest) = line.strip_prefix("@HELLO ") {
          self.parse_hello_header(rest);
          self.state = DecodeState::Hello;
-         return None;
-      }
-      if line == "@CPUINFO" {
+      } else if line == "@CPUINFO" {
          self.cpuinfo_text.clear();
          self.state = DecodeState::CpuInfo;
-         return None;
-      }
-      if line == "@END_HELLO" {
+      } else if line == "@END_HELLO" {
          return Some(self.finish_hello());
-      }
-      if let Some(rest) = line.strip_prefix("@FRAME ") {
+      } else if let Some(rest) = line.strip_prefix("@FRAME ") {
          self.seq = rest.trim().parse::<u64>().unwrap_or(0);
          self.frame = FrameParts::default();
          self.section = Section::None;
          self.section_buffer.clear();
          self.state = DecodeState::Frame;
-         return None;
-      }
-      if let Some(rest) = line.strip_prefix("@END ") {
-         let end_seq = rest.trim().parse::<u64>().unwrap_or(0);
-         return self.finish_frame(end_seq);
-      }
-      if self.state == DecodeState::Frame {
+      } else if let Some(rest) = line.strip_prefix("@END ") {
+         return self.finish_frame(rest.trim().parse::<u64>().unwrap_or(0));
+      } else if self.state == DecodeState::Frame {
          self.flush_section();
          self.section = parse_section_marker(line);
+      } else {
+         let _ = line;
       }
       None
    }
 
    fn parse_hello_header(&mut self, header: &str) {
-      for field in header.split_whitespace() {
-         let Some((key, value)) = field.split_once('=') else {
-            continue;
-         };
+      self.hello = HostInfo::default();
+      for (key, value) in header
+         .split_whitespace()
+         .filter_map(|field| field.split_once('='))
+      {
          match key {
-            "os" => {
-               if value == "darwin" {
-                  self.hello.os = OsKind::Darwin;
-               }
-            },
+            "os" if value == "darwin" => self.hello.os = OsKind::Darwin,
             "arch" => value.clone_into(&mut self.hello.arch),
             "host" => value.clone_into(&mut self.hello.hostname),
             "cpus" => {
-               if let Ok(cores) = value.parse::<usize>() {
+               if let Ok(cores) = value.parse() {
                   self.hello.cpu_cores = cores;
                }
             },
             "mem_total" => {
-               if let Ok(bytes) = value.parse::<u64>() {
+               if let Ok(bytes) = value.parse() {
                   self.hello.mem_total_bytes = bytes;
-                  self.mem_total = bytes;
                }
             },
             "page_size" => {
-               if let Ok(size) = value.parse::<u64>() {
+               if let Ok(size) = value.parse() {
                   self.hello.page_size = size;
-                  self.page_size = size;
                }
             },
-            "boot" => self.hello.boot_time_epoch = value.parse::<u64>().ok(),
+            "boot" => self.hello.boot_time_epoch = value.parse().ok(),
             _ => {},
          }
       }
    }
 
    fn finish_hello(&mut self) -> DecodedMessage {
-      let cpu_model = parse_cpu_name(&self.cpuinfo_text, &self.hello.arch);
+      self.hello.cpu_model = parse_cpu_name(&self.cpuinfo_text, &self.hello.arch);
+      self.hello.cpu_cores = self.hello.cpu_cores.max(1);
       self.state = DecodeState::Idle;
       self.cpuinfo_text.clear();
-      DecodedMessage::Hello(HostInfo {
-         os: self.hello.os,
-         arch: self.hello.arch.clone(),
-         hostname: self.hello.hostname.clone(),
-         cpu_model,
-         cpu_cores: self.hello.cpu_cores,
-         mem_total_bytes: self.hello.mem_total_bytes,
-         page_size: self.hello.page_size,
-         boot_time_epoch: self.hello.boot_time_epoch,
-      })
+      DecodedMessage::Hello(self.hello.clone())
    }
 
    fn finish_frame(&mut self, end_seq: u64) -> Option<DecodedMessage> {
@@ -240,20 +192,29 @@ impl FrameDecoder {
       if end_seq != self.seq {
          return None;
       }
-      let frame = RawFrame {
-         seq:         self.seq,
+      let mut parts = mem::take(&mut self.frame);
+      if let Some(labels) = parts.disk_labels {
+         self.cached_disk_labels = labels;
+      }
+      apply_disk_labels(&mut parts.disks, &self.cached_disk_labels);
+      let mounts = update_cached(&mut self.cached_mounts, parts.mounts);
+      let sensors = update_cached(&mut self.cached_sensors, parts.sensors);
+      let gpus = update_cached(&mut self.cached_gpus, parts.gpus);
+      let procs = update_cached(&mut self.cached_procs, parts.procs);
+      Some(DecodedMessage::Frame(Box::new(RawFrame {
+         seq: self.seq,
          received_at: Instant::now(),
-         cpu:         self.frame.cpu.take(),
-         mem:         self.frame.mem.take(),
-         load:        self.frame.load.take(),
-         net:         mem::take(&mut self.frame.net),
-         disks:       mem::take(&mut self.frame.disks),
-         mounts:      mem::take(&mut self.frame.mounts),
-         sensors:     mem::take(&mut self.frame.sensors),
-         gpus:        mem::take(&mut self.frame.gpus),
-         procs:       mem::take(&mut self.frame.procs),
-      };
-      Some(DecodedMessage::Frame(Box::new(frame)))
+         cpu: parts.cpu,
+         cpu_freq_khz: parts.cpu_freq_khz,
+         mem: parts.mem,
+         load: parts.load,
+         net: parts.net,
+         disks: parts.disks,
+         mounts,
+         sensors,
+         gpus,
+         procs,
+      })))
    }
 
    fn flush_section(&mut self) {
@@ -269,33 +230,21 @@ impl FrameDecoder {
                self.frame.cpu = Some(RawCpuSample::Linux { total, cores });
             }
          },
+         Section::CpuFreq => self.frame.cpu_freq_khz = parse_cpufreq_section(&text),
          Section::Mem => {
             if let Some(sample) = parse_proc_meminfo(&text) {
                self.frame.mem = Some(sample);
             }
          },
-         Section::Load => {
-            if let Some(load) = parse_load_section(&text) {
-               self.frame.load = Some(load);
-            }
-         },
-         Section::Net => {
-            self.frame.net = parse_proc_net_dev(&text);
-         },
-         Section::Disk => {
-            self.frame.disks = parse_proc_diskstats(&text);
-         },
-         Section::Mounts => {
-            self.frame.mounts = parse_df_mounts(&text);
-         },
-         Section::Sensors => {
-            self.frame.sensors = parse_sensors_section(&text);
-         },
-         Section::Gpu => {
-            self.frame.gpus = parse_gpu_section(&text);
-         },
-         Section::Proc | Section::ProcDarwin => {
-            self.frame.procs = parse_proc_section(&text);
+         Section::Load => self.frame.load = parse_load_section(&text).or(self.frame.load),
+         Section::Net => self.frame.net = parse_proc_net_dev(&text),
+         Section::Disk => self.frame.disks = parse_proc_diskstats(&text),
+         Section::DiskLabels => self.frame.disk_labels = Some(parse_disk_labels_section(&text)),
+         Section::Mounts => self.frame.mounts = Some(parse_df_mounts(&text)),
+         Section::Sensors => self.frame.sensors = Some(parse_sensors_section(&text)),
+         Section::Gpu => self.frame.gpus = Some(parse_gpu_section(&text)),
+         Section::Proc => {
+            self.frame.procs = Some(text.lines().filter_map(parse_ps_line).collect());
          },
          Section::DarwinCpu => {
             if let Some(sample) = parse_darwin_cpu(&text) {
@@ -303,60 +252,64 @@ impl FrameDecoder {
             }
          },
          Section::DarwinMem => {
-            self.frame.mem = Some(parse_darwin_mem(&text, self.page_size, self.mem_total));
+            self.frame.mem = Some(parse_darwin_mem(
+               &text,
+               self.hello.page_size,
+               self.hello.mem_total_bytes,
+            ));
          },
-         Section::DarwinNet => {
-            self.frame.net = parse_darwin_net(&text);
-         },
-         Section::DarwinDisk => {
-            self.frame.disks = parse_darwin_disk(&text);
-         },
+         Section::DarwinNet => self.frame.net = parse_darwin_net(&text),
+         Section::DarwinDisk => self.frame.disks = parse_darwin_disk(&text),
          Section::None => {},
       }
+   }
+}
+
+fn update_cached<Item>(slot: &mut Vec<Item>, fresh: Option<Vec<Item>>) -> Vec<Item>
+where
+   Item: Clone,
+{
+   match fresh {
+      Some(items) => {
+         slot.clone_from(&items);
+         items
+      },
+      None => slot.clone(),
    }
 }
 
 fn parse_section_marker(line: &str) -> Section {
    match line {
       "@STAT" => Section::Stat,
+      "@CPUFREQ" => Section::CpuFreq,
       "@MEM" => Section::Mem,
       "@LOAD" => Section::Load,
       "@NET" => Section::Net,
       "@DISK" => Section::Disk,
+      "@DISK_LABELS" => Section::DiskLabels,
       "@MOUNTS" => Section::Mounts,
       "@SENSORS" => Section::Sensors,
       "@GPU" => Section::Gpu,
-      "@PROC" => Section::Proc,
+      "@PROC" | "@PROC_DARWIN" => Section::Proc,
       "@DARWIN_CPU" => Section::DarwinCpu,
       "@DARWIN_MEM" => Section::DarwinMem,
       "@DARWIN_NET" => Section::DarwinNet,
       "@DARWIN_DISK" => Section::DarwinDisk,
-      "@PROC_DARWIN" => Section::ProcDarwin,
       _ => Section::None,
    }
 }
 
-/// Parse a decimal string into a scaled integer with `scale` decimal places.
-/// Extra digits are truncated, missing digits are zero-padded.
 fn parse_scaled_decimal(text: &str, scale: u32) -> Option<u64> {
    let trimmed = text.trim();
-   let (int_part, frac_part) = match trimmed.split_once('.') {
-      Some((int_part, frac_part)) => (int_part, frac_part),
-      None => (trimmed, ""),
-   };
+   let (int_part, frac_part) = trimmed.split_once('.').unwrap_or((trimmed, ""));
    if int_part.is_empty() || !int_part.chars().all(|digit| digit.is_ascii_digit()) {
       return None;
    }
    let int_value = int_part.parse::<u64>().ok()?;
    let scale_factor = 10_u64.checked_pow(scale)?;
-   let mut frac_value = 0_u64;
-   let mut frac_digits = 0_u32;
-   for ch_digit in frac_part.chars() {
-      if frac_digits >= scale {
-         break;
-      }
-      let digit = ch_digit.to_digit(10)?;
-      frac_value = frac_value * 10 + u64::from(digit);
+   let (mut frac_value, mut frac_digits) = (0_u64, 0_u32);
+   for ch_digit in frac_part.chars().take(usize::try_from(scale).ok()?) {
+      frac_value = frac_value * 10 + u64::from(ch_digit.to_digit(10)?);
       frac_digits += 1;
    }
    while frac_digits < scale {
@@ -371,31 +324,17 @@ pub fn parse_cpu_name(cpuinfo: &str, arch: &str) -> String {
    let mut implementer: Option<u32> = None;
    let mut arm_parts: Vec<u32> = Vec::new();
    let mut name_candidate: Option<String> = None;
-   for line in cpuinfo.lines() {
-      let Some((raw_key, raw_value)) = line.split_once(':') else {
-         continue;
-      };
-      let key = raw_key.trim();
-      let value = raw_value.trim();
+   for (raw_key, raw_value) in cpuinfo.lines().filter_map(|line| line.split_once(':')) {
+      let (key, value) = (raw_key.trim(), raw_value.trim());
       match key {
          "model name" | "Model Name" | "cpu model" | "cpu" | "uarch" | "isa" => {
             if name_candidate.is_none() && !value.is_empty() {
                name_candidate = Some(value.to_owned());
             }
          },
-         "CPU implementer" => {
-            let hex = value
-               .strip_prefix("0x")
-               .or_else(|| value.strip_prefix("0X"))
-               .unwrap_or(value);
-            implementer = u32::from_str_radix(hex, 16).ok();
-         },
+         "CPU implementer" => implementer = u32::from_str_radix(strip_hex_prefix(value), 16).ok(),
          "CPU part" => {
-            let hex = value
-               .strip_prefix("0x")
-               .or_else(|| value.strip_prefix("0X"))
-               .unwrap_or(value);
-            if let Ok(part) = u32::from_str_radix(hex, 16) {
+            if let Ok(part) = u32::from_str_radix(strip_hex_prefix(value), 16) {
                arm_parts.push(part);
             }
          },
@@ -405,7 +344,14 @@ pub fn parse_cpu_name(cpuinfo: &str, arch: &str) -> String {
    if let Some(impl_id) = implementer
       && !arm_parts.is_empty()
    {
-      let names = arm_cpu_names(impl_id, &arm_parts);
+      let mut names: Vec<&str> = Vec::new();
+      for &part in &arm_parts {
+         if let Some(name) = lookup_arm_cpu(impl_id, part)
+            && !names.contains(&name)
+         {
+            names.push(name);
+         }
+      }
       if !names.is_empty() {
          return names.join(" / ");
       }
@@ -429,21 +375,14 @@ fn clean_cpu_name(name: &str) -> String {
    }
    result
       .split_whitespace()
-      .filter(|word| *word != "CPU")
+      .filter(|word| {
+         !matches!(*word, "CPU" | "Processor")
+            && !word
+               .strip_suffix("-Core")
+               .is_some_and(|prefix| prefix.chars().all(|ch| ch.is_ascii_digit()))
+      })
       .collect::<Vec<_>>()
       .join(" ")
-}
-
-fn arm_cpu_names(implementer: u32, parts: &[u32]) -> Vec<String> {
-   let mut names: Vec<String> = Vec::new();
-   for &part in parts {
-      if let Some(name) = lookup_arm_cpu(implementer, part)
-         && !names.iter().any(|existing| existing == name)
-      {
-         names.push(name.to_owned());
-      }
-   }
-   names
 }
 
 const fn lookup_arm_cpu(implementer: u32, part: u32) -> Option<&'static str> {
@@ -454,45 +393,40 @@ const fn lookup_arm_cpu(implementer: u32, part: u32) -> Option<&'static str> {
    const HISILICON: u32 = 0x48;
    const APPLE: u32 = 0x61;
    const AMPERE: u32 = 0xC0;
-   if implementer == ARM {
-      return match part {
-         0xD03 => Some("ARM Cortex-A53"),
-         0xD04 => Some("ARM Cortex-A35"),
-         0xD05 => Some("ARM Cortex-A55"),
-         0xD07 => Some("ARM Cortex-A57"),
-         0xD08 => Some("ARM Cortex-A72"),
-         0xD09 => Some("ARM Cortex-A73"),
-         0xD0A => Some("ARM Cortex-A75"),
-         0xD0B => Some("ARM Cortex-A76"),
-         0xD0C => Some("ARM Neoverse-N1"),
-         0xD0D => Some("ARM Cortex-A77"),
-         0xD0E => Some("ARM Cortex-A76AE"),
-         0xD40 => Some("ARM Neoverse-V1"),
-         0xD41 => Some("ARM Cortex-A78"),
-         0xD42 => Some("ARM Cortex-A78AE"),
-         0xD44 => Some("ARM Cortex-X1"),
-         0xD46 => Some("ARM Cortex-A510"),
-         0xD47 => Some("ARM Cortex-A710"),
-         0xD48 => Some("ARM Cortex-X2"),
-         0xD49 => Some("ARM Neoverse-N2"),
-         0xD4A => Some("ARM Neoverse-E1"),
-         0xD4B => Some("ARM Cortex-A78C"),
-         0xD4C => Some("ARM Cortex-X1C"),
-         0xD4D => Some("ARM Cortex-A715"),
-         0xD4E => Some("ARM Cortex-X3"),
-         0xD4F => Some("ARM Neoverse-V2"),
-         0xD80 => Some("ARM Cortex-A520"),
-         0xD81 => Some("ARM Cortex-A720"),
-         0xD82 => Some("ARM Cortex-X4"),
-         0xD84 => Some("ARM Neoverse-V3"),
-         0xD85 => Some("ARM Cortex-X925"),
-         0xD87 => Some("ARM Cortex-A725"),
-         0xD8E => Some("ARM Neoverse-N3"),
-         0xD8F => Some("ARM Cortex-A320"),
-         _ => None,
-      };
-   }
    match (implementer, part) {
+      (ARM, 0xD03) => Some("ARM Cortex-A53"),
+      (ARM, 0xD04) => Some("ARM Cortex-A35"),
+      (ARM, 0xD05) => Some("ARM Cortex-A55"),
+      (ARM, 0xD07) => Some("ARM Cortex-A57"),
+      (ARM, 0xD08) => Some("ARM Cortex-A72"),
+      (ARM, 0xD09) => Some("ARM Cortex-A73"),
+      (ARM, 0xD0A) => Some("ARM Cortex-A75"),
+      (ARM, 0xD0B) => Some("ARM Cortex-A76"),
+      (ARM, 0xD0C) => Some("ARM Neoverse-N1"),
+      (ARM, 0xD0D) => Some("ARM Cortex-A77"),
+      (ARM, 0xD0E) => Some("ARM Cortex-A76AE"),
+      (ARM, 0xD40) => Some("ARM Neoverse-V1"),
+      (ARM, 0xD41) => Some("ARM Cortex-A78"),
+      (ARM, 0xD42) => Some("ARM Cortex-A78AE"),
+      (ARM, 0xD44) => Some("ARM Cortex-X1"),
+      (ARM, 0xD46) => Some("ARM Cortex-A510"),
+      (ARM, 0xD47) => Some("ARM Cortex-A710"),
+      (ARM, 0xD48) => Some("ARM Cortex-X2"),
+      (ARM, 0xD49) => Some("ARM Neoverse-N2"),
+      (ARM, 0xD4A) => Some("ARM Neoverse-E1"),
+      (ARM, 0xD4B) => Some("ARM Cortex-A78C"),
+      (ARM, 0xD4C) => Some("ARM Cortex-X1C"),
+      (ARM, 0xD4D) => Some("ARM Cortex-A715"),
+      (ARM, 0xD4E) => Some("ARM Cortex-X3"),
+      (ARM, 0xD4F) => Some("ARM Neoverse-V2"),
+      (ARM, 0xD80) => Some("ARM Cortex-A520"),
+      (ARM, 0xD81) => Some("ARM Cortex-A720"),
+      (ARM, 0xD82) => Some("ARM Cortex-X4"),
+      (ARM, 0xD84) => Some("ARM Neoverse-V3"),
+      (ARM, 0xD85) => Some("ARM Cortex-X925"),
+      (ARM, 0xD87) => Some("ARM Cortex-A725"),
+      (ARM, 0xD8E) => Some("ARM Neoverse-N3"),
+      (ARM, 0xD8F) => Some("ARM Cortex-A320"),
       (CAVIUM, 0x0A1) => Some("Cavium ThunderX"),
       (CAVIUM, 0x0A2) => Some("Cavium ThunderX 81XX"),
       (CAVIUM, 0x0A3) => Some("Cavium ThunderX 83XX"),
@@ -551,106 +485,119 @@ pub fn parse_proc_stat(text: &str) -> Option<(RawCpuTicks, Vec<RawCpuTicks>)> {
       };
       if label == "cpu" {
          total = Some(parse_cpu_ticks(fields)?);
-         continue;
-      }
-      if label
+      } else if label
          .strip_prefix("cpu")
          .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|digit| digit.is_ascii_digit()))
       {
          cores.push(parse_cpu_ticks(fields)?);
+      } else {
+         let _ = label;
       }
    }
    total.map(|ticks| (ticks, cores))
 }
 
-fn parse_cpu_ticks<'a>(mut fields: impl Iterator<Item = &'a str>) -> Option<RawCpuTicks> {
-   let user = fields.next()?.parse::<u64>().ok()?;
-   let nice = fields.next()?.parse::<u64>().ok()?;
-   let system = fields.next()?.parse::<u64>().ok()?;
-   let idle = fields.next()?.parse::<u64>().ok()?;
-   let iowait = fields.next()?.parse::<u64>().ok()?;
-   let irq = fields.next()?.parse::<u64>().ok()?;
-   let softirq = fields.next()?.parse::<u64>().ok()?;
-   let steal = fields.next()?.parse::<u64>().ok()?;
+fn parse_cpu_ticks<'a, Iter>(mut fields: Iter) -> Option<RawCpuTicks>
+where
+   Iter: Iterator<Item = &'a str>,
+{
+   let mut next = || fields.next()?.parse::<u64>().ok();
    Some(RawCpuTicks {
-      user,
-      nice,
-      system,
-      idle,
-      iowait,
-      irq,
-      softirq,
-      steal,
+      user:    next()?,
+      nice:    next()?,
+      system:  next()?,
+      idle:    next()?,
+      iowait:  next()?,
+      irq:     next()?,
+      softirq: next()?,
+      steal:   next()?,
    })
+}
+
+#[must_use]
+pub fn parse_cpufreq_section(text: &str) -> Option<u64> {
+   let (mut sum, mut count) = (0_u128, 0_u128);
+   for value in text
+      .lines()
+      .filter_map(|line| line.trim().parse::<u64>().ok())
+      .filter(|&val| val > 0)
+   {
+      // Darwin sysctl hw.cpufrequency reports Hz (> 100_000_000); Linux
+      // scaling_cur_freq reports kHz.
+      let khz = if value > 100_000_000 {
+         value / 1000
+      } else {
+         value
+      };
+      sum += u128::from(khz);
+      count += 1;
+   }
+   u64::try_from(sum.checked_div(count)?).ok()
 }
 
 #[must_use]
 pub fn parse_proc_meminfo(text: &str) -> Option<RawMemSample> {
    let mut total_kb: Option<u64> = None;
-   let mut available_kb: Option<u64> = None;
-   let mut free_kb: Option<u64> = None;
-   let mut buffers_kb: Option<u64> = None;
-   let mut cached_kb: Option<u64> = None;
-   let mut reclaimable_kb: Option<u64> = None;
-   let mut swap_total_kb: Option<u64> = None;
-   let mut swap_free_kb: Option<u64> = None;
-   for line in text.lines() {
-      let Some((key, rest)) = line.split_once(':') else {
-         continue;
-      };
-      let Some(value) = rest.split_whitespace().next() else {
-         continue;
-      };
-      let Ok(kib) = value.parse::<u64>() else {
+   let (
+      mut avail,
+      mut free,
+      mut buffers,
+      mut cached,
+      mut reclaimable,
+      mut swap_total,
+      mut swap_free,
+   ) = (0_u64, 0_u64, 0_u64, 0_u64, 0_u64, 0_u64, 0_u64);
+   for (key, rest) in text.lines().filter_map(|line| line.split_once(':')) {
+      let Some(kib) = rest
+         .split_whitespace()
+         .next()
+         .and_then(|val| val.parse::<u64>().ok())
+      else {
          continue;
       };
       match key.trim() {
          "MemTotal" => total_kb = Some(kib),
-         "MemAvailable" => available_kb = Some(kib),
-         "MemFree" => free_kb = Some(kib),
-         "Buffers" => buffers_kb = Some(kib),
-         "Cached" => cached_kb = Some(kib),
-         "SReclaimable" => reclaimable_kb = Some(kib),
-         "SwapTotal" => swap_total_kb = Some(kib),
-         "SwapFree" => swap_free_kb = Some(kib),
+         "MemAvailable" => avail = kib,
+         "MemFree" => free = kib,
+         "Buffers" => buffers = kib,
+         "Cached" => cached = kib,
+         "SReclaimable" => reclaimable = kib,
+         "SwapTotal" => swap_total = kib,
+         "SwapFree" => swap_free = kib,
          _ => {},
       }
    }
-   let total_bytes = total_kb?.checked_mul(1024)?;
-   let combined_cached_kb = cached_kb
-      .unwrap_or(0)
-      .saturating_add(reclaimable_kb.unwrap_or(0));
    Some(RawMemSample::Linux {
-      total_bytes,
-      available_bytes: available_kb.unwrap_or(0).checked_mul(1024)?,
-      free_bytes: free_kb.unwrap_or(0).checked_mul(1024)?,
-      buffers_bytes: buffers_kb.unwrap_or(0).checked_mul(1024)?,
-      cached_bytes: combined_cached_kb.checked_mul(1024)?,
-      swap_total_bytes: swap_total_kb.unwrap_or(0).checked_mul(1024)?,
-      swap_free_bytes: swap_free_kb.unwrap_or(0).checked_mul(1024)?,
+      total_bytes:      total_kb?.checked_mul(1024)?,
+      available_bytes:  avail.checked_mul(1024)?,
+      free_bytes:       free.checked_mul(1024)?,
+      buffers_bytes:    buffers.checked_mul(1024)?,
+      cached_bytes:     cached.saturating_add(reclaimable).checked_mul(1024)?,
+      swap_total_bytes: swap_total.checked_mul(1024)?,
+      swap_free_bytes:  swap_free.checked_mul(1024)?,
    })
 }
 
 #[must_use]
 pub fn parse_proc_loadavg(load_text: &str, uptime_text: Option<&str>) -> Option<RawLoadAvg> {
-   let raw_line = load_text.lines().next()?;
-   let cleaned = raw_line
+   let cleaned = load_text
+      .lines()
+      .next()?
       .trim()
       .trim_start_matches('{')
       .trim_end_matches('}');
    let mut fields = cleaned.split_whitespace();
-   let one = parse_scaled_decimal(fields.next()?, 2)?;
-   let five = parse_scaled_decimal(fields.next()?, 2)?;
-   let fifteen = parse_scaled_decimal(fields.next()?, 2)?;
-   let one_hundredths = u32::try_from(one).ok()?;
-   let five_hundredths = u32::try_from(five).ok()?;
-   let fifteen_hundredths = u32::try_from(fifteen).ok()?;
+   let one_hundredths = u32::try_from(parse_scaled_decimal(fields.next()?, 2)?).ok()?;
+   let five_hundredths = u32::try_from(parse_scaled_decimal(fields.next()?, 2)?).ok()?;
+   let fifteen_hundredths = u32::try_from(parse_scaled_decimal(fields.next()?, 2)?).ok()?;
    let uptime_secs = uptime_text.and_then(|uptime| {
       uptime
          .split_whitespace()
-         .next()
-         .and_then(|value| value.split('.').next())
-         .and_then(|value| value.parse::<u64>().ok())
+         .next()?
+         .split('.')
+         .next()?
+         .parse::<u64>()
+         .ok()
    });
    Some(RawLoadAvg {
       one_hundredths,
@@ -662,133 +609,189 @@ pub fn parse_proc_loadavg(load_text: &str, uptime_text: Option<&str>) -> Option<
 
 #[must_use]
 pub fn parse_proc_net_dev(text: &str) -> Vec<RawNetDev> {
-   let mut devices = Vec::new();
-   for line in text.lines() {
-      let Some((raw_name, rest)) = line.split_once(':') else {
-         continue;
-      };
-      let iface_name = raw_name.trim();
-      if iface_name.is_empty() {
-         continue;
-      }
-      let fields: Vec<&str> = rest.split_whitespace().collect();
-      if fields.len() < 16 {
-         continue;
-      }
-      let (Ok(rx_bytes), Ok(rx_packets), Ok(tx_bytes), Ok(tx_packets)) = (
-         fields[0].parse::<u64>(),
-         fields[1].parse::<u64>(),
-         fields[8].parse::<u64>(),
-         fields[9].parse::<u64>(),
-      ) else {
-         continue;
-      };
-      devices.push(RawNetDev {
-         name: iface_name.to_owned(),
-         rx_bytes,
-         tx_bytes,
-         rx_packets,
-         tx_packets,
-      });
-   }
-   devices
+   text
+      .lines()
+      .filter_map(|line| {
+         let (raw_name, rest) = line.split_once(':')?;
+         let name = raw_name.trim();
+         let fields: Vec<&str> = rest.split_whitespace().collect();
+         if name.is_empty() || fields.len() < 16 {
+            return None;
+         }
+         Some(RawNetDev {
+            name:       name.to_owned(),
+            rx_bytes:   fields[0].parse().ok()?,
+            rx_packets: fields[1].parse().ok()?,
+            tx_bytes:   fields[8].parse().ok()?,
+            tx_packets: fields[9].parse().ok()?,
+         })
+      })
+      .collect()
 }
 
 #[must_use]
 pub fn parse_proc_diskstats(text: &str) -> Vec<RawDiskDev> {
-   let mut devices = Vec::new();
+   text
+      .lines()
+      .filter_map(|line| {
+         let fields: Vec<&str> = line.split_whitespace().collect();
+         if fields.len() < 14 {
+            return None;
+         }
+         Some(RawDiskDev {
+            name:        fields[2].to_owned(),
+            label:       None,
+            model:       None,
+            read_bytes:  fields[5].parse::<u64>().ok()?.saturating_mul(512),
+            write_bytes: fields[9].parse::<u64>().ok()?.saturating_mul(512),
+            io_ms:       fields[12].parse().ok()?,
+         })
+      })
+      .collect()
+}
+
+#[must_use]
+pub fn parse_disk_labels_section(text: &str) -> HashMap<String, DiskMeta> {
+   let mut meta: HashMap<String, DiskMeta> = HashMap::new();
    for line in text.lines() {
-      let fields: Vec<&str> = line.split_whitespace().collect();
-      if fields.len() < 14 {
-         continue;
-      }
-      let (Ok(sectors_read), Ok(sectors_written), Ok(io_ms)) = (
-         fields[5].parse::<u64>(),
-         fields[9].parse::<u64>(),
-         fields[12].parse::<u64>(),
-      ) else {
+      let mut parts = line.split('\t');
+      let Some(dev) = parts.next().map(str::trim).filter(|val| !val.is_empty()) else {
          continue;
       };
-      devices.push(RawDiskDev {
-         name: fields[2].to_owned(),
-         read_bytes: sectors_read.saturating_mul(512),
-         write_bytes: sectors_written.saturating_mul(512),
-         io_ms,
-      });
+      let label = parts
+         .next()
+         .map(clean_disk_label)
+         .filter(|val| !val.is_empty());
+      let model = parts
+         .next()
+         .map(clean_disk_label)
+         .filter(|val| !val.is_empty());
+      if label.is_none() && model.is_none() {
+         continue;
+      }
+      merge_disk_meta(&mut meta, dev, label.as_deref(), model.as_deref());
+      if let Some(parent) = parent_block_name(dev) {
+         merge_disk_meta(&mut meta, parent, label.as_deref(), model.as_deref());
+      }
    }
-   devices
+   meta
+}
+
+pub fn merge_disk_meta<Hasher>(
+   meta: &mut HashMap<String, DiskMeta, Hasher>,
+   dev: &str,
+   label: Option<&str>,
+   model: Option<&str>,
+) where
+   Hasher: BuildHasher,
+{
+   let entry = meta.entry(dev.to_owned()).or_insert((None, None));
+   if entry.0.is_none()
+      && let Some(lbl) = label
+   {
+      entry.0 = Some(lbl.to_owned());
+   }
+   if entry.1.is_none()
+      && let Some(mdl) = model
+   {
+      entry.1 = Some(mdl.to_owned());
+   }
+}
+
+pub fn apply_disk_labels<Hasher>(disks: &mut [RawDiskDev], meta: &HashMap<String, DiskMeta, Hasher>)
+where
+   Hasher: BuildHasher,
+{
+   for disk in disks {
+      if let Some(&(ref label, ref model)) = meta.get(&disk.name) {
+         disk.label.clone_from(label);
+         disk.model.clone_from(model);
+      }
+   }
+}
+
+#[must_use]
+pub fn clean_disk_label(raw: &str) -> String {
+   let cleaned = raw
+      .replace('_', " ")
+      .split_whitespace()
+      .collect::<Vec<_>>()
+      .join(" ");
+   if cleaned.eq_ignore_ascii_case("none") {
+      String::new()
+   } else {
+      cleaned
+   }
+}
+
+#[must_use]
+pub fn parent_block_name(name: &str) -> Option<&str> {
+   let trimmed = name.trim_end_matches(|character: char| character.is_ascii_digit());
+   if trimmed.len() == name.len() {
+      return None;
+   }
+   let parent = trimmed.strip_suffix('p').unwrap_or(trimmed);
+   (!parent.is_empty()).then_some(parent)
 }
 
 #[must_use]
 pub fn parse_df_mounts(text: &str) -> Vec<RawMount> {
-   let mut mounts = Vec::new();
-   for (index, line) in text.lines().enumerate() {
-      if index == 0 {
-         continue;
-      }
-      let fields: Vec<&str> = line.split_whitespace().collect();
-      if fields.len() < 6 {
-         continue;
-      }
-      let (Ok(total_kb), Ok(used_kb), Ok(avail_kb)) = (
-         fields[1].parse::<u64>(),
-         fields[2].parse::<u64>(),
-         fields[3].parse::<u64>(),
-      ) else {
-         continue;
-      };
-      let device = fields[0];
-      let mount_point = fields[5..].join(" ");
-      if mount_point != "/" && is_pseudo_mount(device, &mount_point) {
-         continue;
-      }
-      mounts.push(RawMount {
-         mount_point,
-         device: device.to_owned(),
-         total_bytes: total_kb.saturating_mul(1024),
-         used_bytes: used_kb.saturating_mul(1024),
-         avail_bytes: avail_kb.saturating_mul(1024),
-      });
-   }
-   mounts
+   text
+      .lines()
+      .skip(1)
+      .filter_map(|line| {
+         let fields: Vec<&str> = line.split_whitespace().collect();
+         if fields.len() < 6 {
+            return None;
+         }
+         let device = fields[0];
+         let mount_point = fields[5..].join(" ");
+         if mount_point != "/" && is_pseudo_mount(device, &mount_point) {
+            return None;
+         }
+         Some(RawMount {
+            mount_point,
+            device: device.to_owned(),
+            total_bytes: fields[1].parse::<u64>().ok()?.saturating_mul(1024),
+            used_bytes: fields[2].parse::<u64>().ok()?.saturating_mul(1024),
+            avail_bytes: fields[3].parse::<u64>().ok()?.saturating_mul(1024),
+         })
+      })
+      .collect()
 }
 
 fn is_pseudo_mount(device: &str, mount_point: &str) -> bool {
-   if matches!(
-      device,
-      "none"
-         | "ramfs"
-         | "tmpfs"
-         | "devtmpfs"
-         | "overlay"
-         | "squashfs"
-         | "proc"
-         | "sysfs"
-         | "devfs"
-         | "efivarfs"
-         | "nsfs"
-         | "pstore"
-         | "bpf"
-         | "tracefs"
-         | "securityfs"
-         | "debugfs"
-         | "configfs"
-         | "mqueue"
-         | "hugetlbfs"
-         | "fusectl"
-         | "portal"
-         | "gvfsd-fuse"
-   ) || device.starts_with("map ")
+   const PSEUDO_DEVS: [&str; 22] = [
+      "none",
+      "ramfs",
+      "tmpfs",
+      "devtmpfs",
+      "overlay",
+      "squashfs",
+      "proc",
+      "sysfs",
+      "devfs",
+      "efivarfs",
+      "nsfs",
+      "pstore",
+      "bpf",
+      "tracefs",
+      "securityfs",
+      "debugfs",
+      "configfs",
+      "mqueue",
+      "hugetlbfs",
+      "fusectl",
+      "portal",
+      "gvfsd-fuse",
+   ];
+   PSEUDO_DEVS.contains(&device)
+      || device.starts_with("map ")
       || device.starts_with("cgroup")
-   {
-      return true;
-   }
-   mount_point.starts_with("/run/")
       || mount_point == "/run"
-      || mount_point.starts_with("/dev")
-      || mount_point.starts_with("/proc")
-      || mount_point.starts_with("/sys")
-      || mount_point.starts_with("/System/Volumes/")
+      || ["/run/", "/dev", "/proc", "/sys", "/System/Volumes/"]
+         .iter()
+         .any(|prefix| mount_point.starts_with(prefix))
 }
 
 #[must_use]
@@ -797,86 +800,64 @@ pub fn parse_ps_line(line: &str) -> Option<RawProc> {
    if fields.len() < 9 {
       return None;
    }
-   let pid = fields[0].parse::<u32>().ok()?;
-   let parent_pid = fields[1].parse::<u32>().ok()?;
-   let user = fields[2].to_owned();
-   // The nlwp column is a bare integer count; pcpu is always a decimal
-   // float, so an all-digit field 4 means the nlwp layout is in use.
+   let pid = fields[0].parse().ok()?;
+   let parent_pid = fields[1].parse().ok()?;
+   let state = fields[3].chars().next()?;
    let has_nlwp = fields.len() >= 10 && fields[4].chars().all(|digit| digit.is_ascii_digit());
-   let (state, threads, pcpu_idx, rss_idx, vsz_idx, etime_idx, args_idx) = if has_nlwp {
-      (
-         fields[3].chars().next()?,
-         fields[4].parse::<u32>().ok()?,
-         5,
-         6,
-         7,
-         8,
-         9,
-      )
+   let (threads, off) = if has_nlwp {
+      (fields[4].parse().ok()?, 5)
    } else {
-      (fields[3].chars().next()?, 1, 4, 5, 6, 7, 8)
+      (1, 4)
    };
-   let cpu_tenths = u32::try_from(parse_scaled_decimal(fields[pcpu_idx], 1)?).ok()?;
-   let rss_bytes = fields[rss_idx].parse::<u64>().ok()?.saturating_mul(1024);
-   let vsz_bytes = fields[vsz_idx].parse::<u64>().ok()?.saturating_mul(1024);
-   let elapsed = fields[etime_idx].to_owned();
-   let cmd = fields[args_idx..].join(" ");
+   let cpu_tenths = u32::try_from(parse_scaled_decimal(fields[off], 1)?).ok()?;
+   let rss_bytes = fields[off + 1].parse::<u64>().ok()?.saturating_mul(1024);
+   let vsz_bytes = fields[off + 2].parse::<u64>().ok()?.saturating_mul(1024);
+   let cmd = fields[off + 4..].join(" ");
    let first_token = cmd.split_whitespace().next().unwrap_or(&cmd);
    let comm = if first_token.starts_with('[') && first_token.ends_with(']') {
-      first_token.to_owned()
-   } else {
       first_token
-         .rsplit('/')
-         .next()
-         .unwrap_or(first_token)
-         .to_owned()
-   };
+   } else {
+      first_token.rsplit('/').next().unwrap_or(first_token)
+   }
+   .to_owned();
    Some(RawProc {
       pid,
       ppid: parent_pid,
-      user,
+      user: fields[2].to_owned(),
       state,
       threads,
       cpu_tenths,
       rss_bytes,
       vsz_bytes,
-      elapsed,
+      elapsed: fields[off + 3].to_owned(),
       comm,
       cmd,
    })
 }
 
-fn parse_load_section(text: &str) -> Option<RawLoadAvg> {
-   let mut load_line: Option<&str> = None;
-   let mut uptime_line: Option<&str> = None;
-   let mut boot_epoch: Option<u64> = None;
-   let mut now_epoch: Option<u64> = None;
-   for line in text.lines() {
-      let trimmed = line.trim();
+#[must_use]
+pub fn parse_load_section(text: &str) -> Option<RawLoadAvg> {
+   let (mut load_line, mut uptime_line): (Option<&str>, Option<&str>) = (None, None);
+   let (mut boot_epoch, mut now_epoch): (Option<u64>, Option<u64>) = (None, None);
+   for trimmed in text.lines().map(str::trim) {
       if let Some(rest) = trimmed.strip_prefix("boot=") {
          let mut parts = rest.split_whitespace();
-         boot_epoch = parts.next().and_then(|val| val.parse::<u64>().ok());
-         if let Some(now) = parts.find_map(|part| part.strip_prefix("now=")) {
-            now_epoch = now.parse::<u64>().ok();
-         }
-         continue;
-      }
-      if trimmed.starts_with('{') {
+         boot_epoch = parts.next().and_then(|val| val.parse().ok());
+         now_epoch = parts
+            .find_map(|part| part.strip_prefix("now="))
+            .and_then(|val| val.parse().ok());
+      } else if trimmed.starts_with('{') {
          load_line = Some(trimmed);
-         continue;
-      }
-      if trimmed
-         .chars()
-         .next()
-         .is_some_and(|first_char| first_char.is_ascii_digit())
-      {
+      } else if trimmed.chars().next().is_some_and(|ch| ch.is_ascii_digit()) {
          if load_line.is_none() {
             load_line = Some(trimmed);
-            continue;
-         }
-         if uptime_line.is_none() {
+         } else if uptime_line.is_none() {
             uptime_line = Some(trimmed);
+         } else {
+            let _ = trimmed;
          }
+      } else {
+         let _ = trimmed;
       }
    }
    let mut result = parse_proc_loadavg(load_line?, uptime_line)?;
@@ -889,102 +870,201 @@ fn parse_load_section(text: &str) -> Option<RawLoadAvg> {
 }
 
 fn parse_sensors_section(text: &str) -> Vec<RawSensor> {
-   let mut sensors = Vec::new();
-   for line in text.lines() {
-      let fields: Vec<&str> = line.split('\t').collect();
-      if fields.len() != 3 {
-         continue;
-      }
-      let Ok(temp_milli) = fields[2].parse::<i32>() else {
-         continue;
-      };
-      sensors.push(RawSensor {
-         chip: fields[0].to_owned(),
-         label: fields[1].to_owned(),
-         temp_milli,
-      });
-   }
-   sensors
+   text
+      .lines()
+      .filter_map(|line| {
+         let fields: Vec<&str> = line.split('\t').collect();
+         if fields.len() != 3 {
+            return None;
+         }
+         Some(RawSensor {
+            chip:       fields[0].to_owned(),
+            label:      fields[1].to_owned(),
+            temp_milli: fields[2].parse().ok()?,
+         })
+      })
+      .collect()
 }
 
 fn parse_gpu_section(text: &str) -> Vec<RawGpu> {
-   let mut gpus = Vec::new();
-   for line in text.lines() {
-      let fields: Vec<&str> = line.split('\t').collect();
-      if fields.len() != 9 {
-         continue;
-      }
-      let Ok(index) = fields[0].parse::<u32>() else {
-         continue;
-      };
-      let vendor = match fields[1] {
-         "amd" => GpuVendor::Amd,
-         "nvidia" => GpuVendor::Nvidia,
-         "intel" => GpuVendor::Intel,
-         "apple" => GpuVendor::Apple,
-         _ => GpuVendor::Other,
-      };
-      let power_state = if fields[2] == "suspended" {
-         GpuPowerState::Suspended
-      } else {
-         GpuPowerState::Active
-      };
-      gpus.push(RawGpu {
-         index,
-         name: fields[3].to_owned(),
-         vendor,
-         power_state,
-         busy_tenths: parse_gpu_opt(fields[4], |val| val.parse::<u16>().ok()),
-         vram_used_bytes: parse_gpu_opt(fields[5], |val| val.parse::<u64>().ok()),
-         vram_total_bytes: parse_gpu_opt(fields[6], |val| val.parse::<u64>().ok()),
-         temp_milli: parse_gpu_opt(fields[7], |val| val.parse::<i32>().ok()),
-         power_milliwatts: parse_gpu_opt(fields[8], |val| val.parse::<u32>().ok()),
-      });
-   }
+   let mut gpus: Vec<RawGpu> = text
+      .lines()
+      .filter_map(|line| {
+         let fields: Vec<&str> = line.split('\t').collect();
+         if fields.len() != 9 {
+            return None;
+         }
+         let vendor = match fields[1] {
+            "amd" => GpuVendor::Amd,
+            "nvidia" => GpuVendor::Nvidia,
+            "intel" => GpuVendor::Intel,
+            "apple" => GpuVendor::Apple,
+            _ => GpuVendor::Other,
+         };
+         let opt = |idx: usize| (fields[idx] != "-").then_some(fields[idx]);
+         Some(RawGpu {
+            index: fields[0].parse().ok()?,
+            name: resolve_gpu_name(fields[3], vendor),
+            vendor,
+            power_state: if fields[2] == "suspended" {
+               GpuPowerState::Suspended
+            } else {
+               GpuPowerState::Active
+            },
+            busy_tenths: opt(4).and_then(|val| val.parse().ok()),
+            vram_used_bytes: opt(5).and_then(|val| val.parse().ok()),
+            vram_total_bytes: opt(6).and_then(|val| val.parse().ok()),
+            temp_milli: opt(7).and_then(|val| val.parse().ok()),
+            power_milliwatts: opt(8).and_then(|val| val.parse().ok()),
+         })
+      })
+      .collect();
    gpus.sort_by_key(|gpu| gpu.index);
    gpus
 }
 
-fn parse_gpu_opt<T>(text: &str, parse: impl FnOnce(&str) -> Option<T>) -> Option<T> {
-   if text == "-" {
+fn resolve_gpu_name(raw_name: &str, vendor: GpuVendor) -> String {
+   if let Some(rest) = raw_name.strip_prefix("pci:")
+      && let Some((vendor_hex, device_hex)) = rest.split_once(':')
+   {
+      if let Some(found) = lookup_pci_device_name(vendor_hex, device_hex) {
+         return found;
+      }
+      let short_dev = strip_hex_prefix(device_hex);
+      if !short_dev.is_empty() {
+         return format!("{vendor} {short_dev}");
+      }
+   }
+   raw_name.to_owned()
+}
+
+fn strip_hex_prefix(raw: &str) -> &str {
+   let trimmed = raw.trim();
+   trimmed
+      .strip_prefix("0x")
+      .or_else(|| trimmed.strip_prefix("0X"))
+      .unwrap_or(trimmed)
+}
+
+fn pci_ids_text() -> Option<&'static str> {
+   static PCI_IDS: OnceLock<Option<String>> = OnceLock::new();
+   PCI_IDS
+      .get_or_init(|| {
+         [
+            "/usr/share/hwdata/pci.ids",
+            "/usr/share/misc/pci.ids",
+            "/run/current-system/sw/share/hwdata/pci.ids",
+         ]
+         .into_iter()
+         .find_map(|path| fs::read_to_string(Path::new(path)).ok())
+      })
+      .as_deref()
+}
+
+type PciNameCache = Mutex<HashMap<(String, String), Option<String>>>;
+
+#[must_use]
+pub fn lookup_pci_device_name(vendor_hex: &str, device_hex: &str) -> Option<String> {
+   static CACHE: OnceLock<PciNameCache> = OnceLock::new();
+   let vendor_id = strip_hex_prefix(vendor_hex).to_ascii_lowercase();
+   let device_id = strip_hex_prefix(device_hex).to_ascii_lowercase();
+   if vendor_id.is_empty() || device_id.is_empty() {
       return None;
    }
-   parse(text)
+   let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+   let key = (vendor_id.clone(), device_id.clone());
+   if let Ok(guard) = cache.lock()
+      && let Some(hit) = guard.get(&key)
+   {
+      return hit.clone();
+   }
+   let found = lookup_pci_ids(&vendor_id, &device_id)
+      .or_else(|| lookup_systemd_hwdb(&vendor_id, &device_id));
+   if let Ok(mut guard) = cache.lock() {
+      let _ = guard.insert(key, found.clone());
+   }
+   found
 }
 
-fn parse_proc_section(text: &str) -> Vec<RawProc> {
-   text.lines().filter_map(parse_ps_line).collect()
+fn clean_pci_desc(raw: &str) -> Option<String> {
+   let clean = raw.trim();
+   let preferred = clean
+      .split_once('[')
+      .and_then(|(_, after)| after.split_once(']'))
+      .map(|(inner, _)| inner.trim())
+      .filter(|inner| !inner.is_empty())
+      .unwrap_or(clean);
+   (!preferred.is_empty()).then(|| preferred.to_owned())
 }
 
-fn parse_darwin_cpu(text: &str) -> Option<RawCpuSample> {
-   for line in text.lines() {
-      let trimmed = line.trim();
+fn lookup_pci_ids(vendor_id: &str, device_id: &str) -> Option<String> {
+   let mut in_vendor = false;
+   for line in pci_ids_text()?.lines() {
+      if line.is_empty() || line.starts_with('#') {
+         continue;
+      }
+      if !line.starts_with('\t') {
+         if in_vendor {
+            break;
+         }
+         in_vendor = line
+            .split_once(' ')
+            .is_some_and(|(code, _)| code.eq_ignore_ascii_case(vendor_id));
+         continue;
+      }
+      let Some(rest) = line.strip_prefix('\t') else {
+         continue;
+      };
+      if !in_vendor || rest.starts_with('\t') {
+         continue;
+      }
+      if let Some((code, desc)) = rest.split_once(' ')
+         && code.eq_ignore_ascii_case(device_id)
+      {
+         return clean_pci_desc(desc);
+      }
+   }
+   None
+}
+
+fn lookup_systemd_hwdb(vendor_id: &str, device_id: &str) -> Option<String> {
+   let vendor = u32::from_str_radix(vendor_id, 16).ok()?;
+   let device = u32::from_str_radix(device_id, 16).ok()?;
+   let modalias = format!("pci:v{vendor:08X}d{device:08X}");
+   let output = Command::new("systemd-hwdb")
+      .args(["query", &modalias])
+      .output()
+      .ok()?;
+   if !output.status.success() {
+      return None;
+   }
+   String::from_utf8_lossy(&output.stdout)
+      .lines()
+      .find_map(|line| line.strip_prefix("ID_MODEL_FROM_DATABASE="))
+      .and_then(clean_pci_desc)
+}
+
+#[must_use]
+pub fn parse_darwin_cpu(text: &str) -> Option<RawCpuSample> {
+   for trimmed in text.lines().map(str::trim) {
       if let Some(rest) = trimmed.strip_prefix("CPU usage:") {
-         let user = parse_cpu_usage_percent(rest, "user")?;
-         let system = parse_cpu_usage_percent(rest, "sys")?;
-         let idle = parse_cpu_usage_percent(rest, "idle")?;
          return Some(RawCpuSample::Darwin {
-            user_tenths:   user,
-            system_tenths: system,
-            idle_tenths:   idle,
+            user_tenths:   parse_cpu_usage_percent(rest, "user")?,
+            system_tenths: parse_cpu_usage_percent(rest, "sys")?,
+            idle_tenths:   parse_cpu_usage_percent(rest, "idle")?,
          });
       }
-      // The iostat CPU fallback prints three bare percentages: user sys idle.
       let fields: Vec<&str> = trimmed.split_whitespace().collect();
       if fields.len() == 3
-         && fields.iter().all(|field| {
-            field
-               .chars()
-               .all(|digit| digit.is_ascii_digit() || digit == '.')
-         })
+         && fields
+            .iter()
+            .all(|field| field.chars().all(|ch| ch.is_ascii_digit() || ch == '.'))
       {
-         let user = parse_scaled_decimal(fields[0], 1).and_then(|val| u16::try_from(val).ok())?;
-         let system = parse_scaled_decimal(fields[1], 1).and_then(|val| u16::try_from(val).ok())?;
-         let idle = parse_scaled_decimal(fields[2], 1).and_then(|val| u16::try_from(val).ok())?;
+         let parse_pct = |raw: &str| u16::try_from(parse_scaled_decimal(raw, 1)?).ok();
          return Some(RawCpuSample::Darwin {
-            user_tenths:   user,
-            system_tenths: system,
-            idle_tenths:   idle,
+            user_tenths:   parse_pct(fields[0])?,
+            system_tenths: parse_pct(fields[1])?,
+            idle_tenths:   parse_pct(fields[2])?,
          });
       }
    }
@@ -992,95 +1072,64 @@ fn parse_darwin_cpu(text: &str) -> Option<RawCpuSample> {
 }
 
 fn parse_cpu_usage_percent(text: &str, label: &str) -> Option<u16> {
-   let pattern = format!("% {label}");
-   let pos = text.find(&pattern)?;
-   let before = text.get(..pos)?;
-   let number_start = before
-      .rfind(|character: char| !character.is_ascii_digit() && character != '.')
+   let before = text.get(..text.find(&format!("% {label}"))?)?;
+   let start = before
+      .rfind(|ch: char| !ch.is_ascii_digit() && ch != '.')
       .map_or(0, |offset| offset + 1);
-   let tenths = parse_scaled_decimal(before.get(number_start..)?, 1)?;
-   u16::try_from(tenths).ok()
+   u16::try_from(parse_scaled_decimal(before.get(start..)?, 1)?).ok()
 }
 
-fn parse_darwin_mem(text: &str, page_size: u64, mem_total: u64) -> RawMemSample {
-   let resolved_page_size = if page_size == 0 { 4096 } else { page_size };
-   let mut free_pages: Option<u64> = None;
-   let mut active_pages: Option<u64> = None;
-   let mut inactive_pages: Option<u64> = None;
-   let mut speculative_pages: Option<u64> = None;
-   let mut wired_pages: Option<u64> = None;
-   let mut compressed_pages: Option<u64> = None;
-   let mut swap_total_bytes: Option<u64> = None;
-   let mut swap_used_bytes: Option<u64> = None;
-   for line in text.lines() {
-      let trimmed = line.trim();
-      if let Some(rest) = trimmed.strip_prefix("Pages free:") {
-         free_pages = parse_vm_stat_pages(rest);
-         continue;
-      }
-      if let Some(rest) = trimmed.strip_prefix("Pages active:") {
-         active_pages = parse_vm_stat_pages(rest);
-         continue;
-      }
-      if let Some(rest) = trimmed.strip_prefix("Pages inactive:") {
-         inactive_pages = parse_vm_stat_pages(rest);
-         continue;
-      }
-      if let Some(rest) = trimmed.strip_prefix("Pages speculative:") {
-         speculative_pages = parse_vm_stat_pages(rest);
-         continue;
-      }
-      if let Some(rest) = trimmed.strip_prefix("Pages wired down:") {
-         wired_pages = parse_vm_stat_pages(rest);
-         continue;
-      }
-      if let Some(rest) = trimmed.strip_prefix("Pages occupied by compressor:") {
-         compressed_pages = parse_vm_stat_pages(rest);
-         continue;
-      }
-      if trimmed.starts_with("total = ")
-         && let Some((total, used)) = parse_swapusage(trimmed)
+#[must_use]
+pub fn parse_darwin_mem(text: &str, page_size: u64, mem_total: u64) -> RawMemSample {
+   let (mut free, mut active, mut inactive, mut speculative, mut wired, mut compressed) =
+      (0_u64, 0_u64, 0_u64, 0_u64, 0_u64, 0_u64);
+   let (mut swap_total, mut swap_used) = (0_u64, 0_u64);
+   for trimmed in text.lines().map(str::trim) {
+      if let Some((key, rest)) = trimmed.split_once(':') {
+         let Some(pages) = rest.trim().trim_end_matches('.').parse::<u64>().ok() else {
+            continue;
+         };
+         match key {
+            "Pages free" => free = pages,
+            "Pages active" => active = pages,
+            "Pages inactive" => inactive = pages,
+            "Pages speculative" => speculative = pages,
+            "Pages wired down" => wired = pages,
+            "Pages occupied by compressor" => compressed = pages,
+            _ => {},
+         }
+      } else if trimmed.starts_with("total = ")
+         && let Some(total) = extract_swap_value(trimmed, "total")
       {
-         swap_total_bytes = Some(total);
-         swap_used_bytes = Some(used);
+         swap_total = total;
+         swap_used = extract_swap_value(trimmed, "used").unwrap_or(0);
+      } else {
+         let _ = trimmed;
       }
    }
    RawMemSample::Darwin {
       total_bytes:       mem_total,
-      page_size:         resolved_page_size,
-      active_pages:      active_pages.unwrap_or(0),
-      wired_pages:       wired_pages.unwrap_or(0),
-      compressed_pages:  compressed_pages.unwrap_or(0),
-      inactive_pages:    inactive_pages.unwrap_or(0),
-      speculative_pages: speculative_pages.unwrap_or(0),
-      free_pages:        free_pages.unwrap_or(0),
-      swap_total_bytes:  swap_total_bytes.unwrap_or(0),
-      swap_used_bytes:   swap_used_bytes.unwrap_or(0),
+      page_size:         if page_size == 0 { 4096 } else { page_size },
+      active_pages:      active,
+      wired_pages:       wired,
+      compressed_pages:  compressed,
+      inactive_pages:    inactive,
+      speculative_pages: speculative,
+      free_pages:        free,
+      swap_total_bytes:  swap_total,
+      swap_used_bytes:   swap_used,
    }
-}
-
-fn parse_vm_stat_pages(text: &str) -> Option<u64> {
-   text.trim().trim_end_matches('.').parse::<u64>().ok()
-}
-
-fn parse_swapusage(text: &str) -> Option<(u64, u64)> {
-   let total = extract_swap_value(text, "total")?;
-   let used = extract_swap_value(text, "used").unwrap_or(0);
-   Some((total, used))
 }
 
 fn extract_swap_value(text: &str, key: &str) -> Option<u64> {
    let pattern = format!("{key} = ");
-   let pos = text.find(&pattern)?;
-   let after = text.get(pos + pattern.len()..)?;
-   let end = after.find([' ', '\t']).unwrap_or(after.len());
-   let value_str = after.get(..end)?;
+   let after = text.get(text.find(&pattern)? + pattern.len()..)?;
+   let value_str = after.get(..after.find([' ', '\t']).unwrap_or(after.len()))?;
    let split_at = value_str
-      .find(|character: char| !character.is_ascii_digit() && character != '.')
+      .find(|ch: char| !ch.is_ascii_digit() && ch != '.')
       .unwrap_or(value_str.len());
    let (number_part, unit) = value_str.split_at(split_at);
    let scaled = parse_scaled_decimal(number_part, 2)?;
-   // vm.swapusage uses binary suffixes: K=1024, M=1024^2, G=1024^3.
    let multiplier: u64 = match unit {
       "B" => 1,
       "K" => 1024,
@@ -1097,38 +1146,29 @@ fn extract_swap_value(text: &str, key: &str) -> Option<u64> {
    .ok()
 }
 
-fn parse_darwin_net(text: &str) -> Vec<RawNetDev> {
-   let mut devices = Vec::new();
-   for line in text.lines() {
-      let fields: Vec<&str> = line.split_whitespace().collect();
-      if fields.len() < 10 || !fields[2].starts_with("<Link#") {
-         continue;
-      }
-      let has_mac = fields.len() >= 11 && fields[3].contains(':');
-      let (rx_pkts_idx, rx_bytes_idx, tx_pkts_idx, tx_bytes_idx) =
-         if has_mac { (4, 6, 7, 9) } else { (3, 5, 6, 8) };
-      let (Ok(rx_packets), Ok(rx_bytes), Ok(tx_packets), Ok(tx_bytes)) = (
-         fields[rx_pkts_idx].parse::<u64>(),
-         fields[rx_bytes_idx].parse::<u64>(),
-         fields[tx_pkts_idx].parse::<u64>(),
-         fields[tx_bytes_idx].parse::<u64>(),
-      ) else {
-         continue;
-      };
-      devices.push(RawNetDev {
-         name: fields[0].to_owned(),
-         rx_bytes,
-         tx_bytes,
-         rx_packets,
-         tx_packets,
-      });
-   }
-   devices
+#[must_use]
+pub fn parse_darwin_net(text: &str) -> Vec<RawNetDev> {
+   text
+      .lines()
+      .filter_map(|line| {
+         let fields: Vec<&str> = line.split_whitespace().collect();
+         if fields.len() < 10 || !fields[2].starts_with("<Link#") {
+            return None;
+         }
+         let off = usize::from(fields.len() >= 11 && fields[3].contains(':'));
+         Some(RawNetDev {
+            name:       fields[0].to_owned(),
+            rx_packets: fields[3 + off].parse().ok()?,
+            rx_bytes:   fields[5 + off].parse().ok()?,
+            tx_packets: fields[6 + off].parse().ok()?,
+            tx_bytes:   fields[8 + off].parse().ok()?,
+         })
+      })
+      .collect()
 }
 
-fn parse_darwin_disk(text: &str) -> Vec<RawDiskDev> {
-   // iostat -Id prints disk names as a header, then rows of KB/t, xfrs, MB
-   // triples. Only the MB total is available; read/write split is not.
+#[must_use]
+pub fn parse_darwin_disk(text: &str) -> Vec<RawDiskDev> {
    let mut disk_names: Vec<String> = Vec::new();
    let mut devices = Vec::new();
    for line in text.lines() {
@@ -1137,30 +1177,27 @@ fn parse_darwin_disk(text: &str) -> Vec<RawDiskDev> {
          continue;
       }
       if fields.iter().all(|field| field.starts_with("disk")) {
-         disk_names = fields.iter().copied().map(str::to_owned).collect();
+         disk_names = fields.into_iter().map(str::to_owned).collect();
          continue;
       }
       if disk_names.is_empty() || fields.len() != disk_names.len() * 3 {
          continue;
       }
-      for (index, name) in disk_names.iter().enumerate() {
-         let mb_str = fields[index * 3 + 2];
-         let Some(mb_hundredths) = parse_scaled_decimal(mb_str, 2) else {
-            continue;
-         };
-         let total_bytes = mb_hundredths
-            .checked_mul(1024 * 1024)
-            .and_then(|val| val.checked_div(100));
-         if let Some(bytes) = total_bytes {
+      for (index, name) in mem::take(&mut disk_names).into_iter().enumerate() {
+         if let Some(bytes) = parse_scaled_decimal(fields[index * 3 + 2], 2)
+            .and_then(|val| val.checked_mul(1024 * 1024))
+            .and_then(|val| val.checked_div(100))
+         {
             devices.push(RawDiskDev {
-               name:        name.clone(),
-               read_bytes:  bytes,
+               name,
+               label: None,
+               model: None,
+               read_bytes: bytes,
                write_bytes: 0,
-               io_ms:       0,
+               io_ms: 0,
             });
          }
       }
-      disk_names.clear();
    }
    devices
 }

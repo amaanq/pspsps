@@ -51,6 +51,7 @@ use crate::{
       ConnectionState,
       HostCommand,
       HostEvent,
+      HostEventKind,
       HostId,
       HostSpec,
       OsKind,
@@ -60,7 +61,7 @@ use crate::{
 };
 
 const STDERR_CAP: usize = 512;
-const POLL_INTERVAL_MS: u64 = 100;
+const POLL_INTERVAL_MS: u64 = 15;
 const MAX_RECONNECT_ATTEMPTS: u32 = 3;
 
 enum StreamEvent {
@@ -102,16 +103,187 @@ impl RemoteHandle {
    }
 }
 
-struct RemoteState {
-   handle:        Option<RemoteHandle>,
-   reader_rx:     Option<Receiver<StreamEvent>>,
-   attempt:       u32,
-   is_online:     bool,
-   is_stale:      bool,
-   gave_up:       bool,
-   last_rtt:      Option<u32>,
-   last_frame_at: Option<Instant>,
-   next_spawn_at: Instant,
+struct RemoteWorker<'worker> {
+   host_id:          HostId,
+   spec:             &'worker HostSpec,
+   event_tx:         &'worker Sender<HostEvent>,
+   stderr_buf:       Arc<Mutex<String>>,
+   jitter:           Duration,
+   handle:           Option<RemoteHandle>,
+   reader_rx:        Option<Receiver<StreamEvent>>,
+   active_transport: TransportKind,
+   attempt:          u32,
+   is_online:        bool,
+   is_stale:         bool,
+   gave_up:          bool,
+   last_rtt:         Option<u32>,
+   last_frame_at:    Option<Instant>,
+   next_spawn_at:    Instant,
+}
+
+impl<'worker> RemoteWorker<'worker> {
+   fn new(host_id: HostId, spec: &'worker HostSpec, event_tx: &'worker Sender<HostEvent>) -> Self {
+      Self {
+         host_id,
+         spec,
+         event_tx,
+         stderr_buf: Arc::new(Mutex::new(String::new())),
+         jitter: Duration::from_millis((host_id.wrapping_mul(137) & 0x1FF) as u64),
+         handle: None,
+         reader_rx: None,
+         active_transport: spec.transport,
+         attempt: 0,
+         is_online: false,
+         is_stale: false,
+         gave_up: false,
+         last_rtt: None,
+         last_frame_at: None,
+         next_spawn_at: Instant::now(),
+      }
+   }
+
+   fn emit(&self, kind: HostEventKind) {
+      emit(self.event_tx, self.host_id, kind);
+   }
+
+   fn emit_state(&self, state: ConnectionState) {
+      emit_state(self.event_tx, self.host_id, state);
+   }
+
+   fn clear_session(&mut self) -> Option<ExitStatus> {
+      let status = self.handle.as_mut().and_then(RemoteHandle::close);
+      self.handle = None;
+      self.reader_rx = None;
+      self.is_online = false;
+      self.is_stale = false;
+      self.last_rtt = None;
+      self.last_frame_at = None;
+      status
+   }
+
+   fn reset_for_reconnect(&mut self, transport: TransportKind) {
+      let _ = self.clear_session();
+      self.active_transport = transport;
+      self.attempt = 0;
+      self.gave_up = false;
+      self.next_spawn_at = Instant::now();
+      self.emit(HostEventKind::TransportChanged(transport));
+      self.emit_state(ConnectionState::Connecting);
+   }
+
+   fn record_failure(&mut self, reason: String) {
+      self.attempt = self.attempt.saturating_add(1);
+      self.emit_state(ConnectionState::Offline(reason));
+      if self.attempt >= MAX_RECONNECT_ATTEMPTS {
+         self.gave_up = true;
+         return;
+      }
+      let next_retry = Instant::now() + backoff_delay(self.attempt) + self.jitter;
+      self.next_spawn_at = next_retry;
+      self.emit_state(ConnectionState::Reconnecting(ReconnectInfo {
+         attempt: self.attempt,
+         next_retry,
+      }));
+   }
+
+   fn spawn_or_backoff(&mut self, interval_ms: u64) {
+      if let Ok(mut guard) = self.stderr_buf.lock() {
+         guard.clear();
+      }
+      match spawn_remote_session(
+         self.spec,
+         self.active_transport,
+         interval_ms,
+         Arc::clone(&self.stderr_buf),
+      ) {
+         Ok((new_handle, new_reader_rx, resolved_transport)) => {
+            if resolved_transport != self.active_transport {
+               self.active_transport = resolved_transport;
+               self.emit(HostEventKind::TransportChanged(resolved_transport));
+            }
+            self.handle = Some(new_handle);
+            self.reader_rx = Some(new_reader_rx);
+            self.last_rtt = None;
+            self.last_frame_at = None;
+            self.is_online = false;
+            self.is_stale = false;
+         },
+         Err(err_msg) => self.record_failure(err_msg),
+      }
+   }
+
+   fn handle_timeout(&mut self, stale_after: Duration) {
+      if self.handle.is_none() {
+         return;
+      }
+      let reader_done = self.reader_rx.take().is_none_or(|reader_rx| {
+         let done = self.drain_reader(&reader_rx);
+         self.reader_rx = Some(reader_rx);
+         done
+      });
+      if reader_done {
+         self.handle_disconnect();
+         return;
+      }
+      if self.is_online
+         && let Some(rtt_micros) = self.handle.as_ref().and_then(RemoteHandle::rtt_micros)
+         && self.last_rtt != Some(rtt_micros)
+      {
+         self.last_rtt = Some(rtt_micros);
+         self.emit(HostEventKind::Rtt(rtt_micros));
+      }
+      if self.is_online
+         && !self.is_stale
+         && self
+            .last_frame_at
+            .is_some_and(|last| Instant::now().saturating_duration_since(last) >= stale_after)
+      {
+         self.emit_state(ConnectionState::Stale);
+         self.is_stale = true;
+      }
+   }
+
+   fn drain_reader(&mut self, reader_rx: &Receiver<StreamEvent>) -> bool {
+      loop {
+         match reader_rx.try_recv() {
+            Ok(StreamEvent::Decoded(DecodedMessage::Hello(info))) => {
+               self.emit(HostEventKind::Hello(info));
+               self.emit_state(ConnectionState::Online);
+               self.attempt = 0;
+               self.is_online = true;
+               self.is_stale = false;
+               self.last_frame_at = Some(Instant::now());
+            },
+            Ok(StreamEvent::Decoded(DecodedMessage::Frame(frame))) => {
+               self.emit(HostEventKind::Frame(frame));
+               self.last_frame_at = Some(Instant::now());
+               if self.is_stale {
+                  self.emit_state(ConnectionState::Online);
+                  self.is_stale = false;
+               }
+            },
+            Ok(StreamEvent::Eof) | Err(TryRecvError::Disconnected) => return true,
+            Err(TryRecvError::Empty) => return false,
+         }
+      }
+   }
+
+   fn handle_disconnect(&mut self) {
+      let was_online = self.is_online;
+      let status = self.clear_session();
+      if !was_online && self.active_transport == TransportKind::Qsh {
+         self.active_transport = TransportKind::Ssh;
+         self.next_spawn_at = Instant::now();
+         self.emit(HostEventKind::TransportChanged(TransportKind::Ssh));
+         return;
+      }
+      let reason = if status.is_none_or(|exit_status| !exit_status.success()) {
+         stderr_reason(&self.stderr_buf)
+      } else {
+         String::from("connection closed")
+      };
+      self.record_failure(reason);
+   }
 }
 
 pub struct FleetManager {
@@ -128,13 +300,13 @@ impl FleetManager {
 
       for (host_id, spec) in hosts.iter().enumerate() {
          let (cmd_tx, cmd_rx) = mpsc::channel();
-         let worker_event_tx = event_tx.clone();
+         let worker_tx = event_tx.clone();
          let worker_spec = spec.clone();
          let worker = thread::spawn(move || {
             if worker_spec.is_local {
-               run_local_host(host_id, &worker_event_tx, &cmd_rx, interval);
+               run_local_host(host_id, &worker_tx, &cmd_rx, interval);
             } else {
-               run_remote_host(host_id, &worker_spec, &worker_event_tx, &cmd_rx, interval);
+               run_remote_host(host_id, &worker_spec, &worker_tx, &cmd_rx, interval);
             }
          });
          commands.push(cmd_tx);
@@ -156,6 +328,12 @@ impl FleetManager {
       }
    }
 
+   pub fn set_interval(&self, interval: Duration) {
+      for sender in &self.commands {
+         let _ = sender.send(HostCommand::SetInterval(interval));
+      }
+   }
+
    pub fn request_proc_cwd(&self, host_id: HostId, pid: u32, os_kind: OsKind) {
       if let Some(sender) = self.commands.get(host_id) {
          let _ = sender.send(HostCommand::FetchProcCwd { pid, os: os_kind });
@@ -174,69 +352,67 @@ impl Drop for FleetManager {
    }
 }
 
+fn emit(event_tx: &Sender<HostEvent>, host_id: HostId, kind: HostEventKind) {
+   let _ = event_tx.send(HostEvent { host_id, kind });
+}
+
 fn emit_state(event_tx: &Sender<HostEvent>, host_id: HostId, state: ConnectionState) {
-   let _ = event_tx.send(HostEvent::StateChanged { host_id, state });
+   emit(event_tx, host_id, HostEventKind::StateChanged(state));
+}
+
+fn send_cwd(event_tx: &Sender<HostEvent>, host_id: HostId, pid: u32, cwd: Option<String>) {
+   emit(event_tx, host_id, HostEventKind::ProcCwd { pid, cwd });
 }
 
 fn run_local_host(
    host_id: HostId,
    event_tx: &Sender<HostEvent>,
    cmd_rx: &Receiver<HostCommand>,
-   interval: Duration,
+   mut interval: Duration,
 ) {
-   let mut seq: u64 = 0;
-
+   let mut seq = 0_u64;
+   let mut cache = probe::LocalProbeCache::default();
    'outer: loop {
       emit_state(event_tx, host_id, ConnectionState::Connecting);
-
-      match probe::collect_local_hello() {
+      let interval_ms = u64::try_from(interval.as_millis()).unwrap_or(1000).max(100);
+      let online = match probe::collect_local_hello() {
          Ok(info) => {
-            let _ = event_tx.send(HostEvent::Hello { host_id, info });
+            emit(event_tx, host_id, HostEventKind::Hello(info));
             emit_state(event_tx, host_id, ConnectionState::Online);
             seq = seq.wrapping_add(1);
-            if let Ok(frame) = probe::collect_local_frame(seq) {
-               let _ = event_tx.send(HostEvent::Frame {
-                  host_id,
-                  frame: Box::new(frame),
-               });
+            if let Ok(frame) = probe::collect_local_frame(seq, interval_ms, &mut cache) {
+               emit(event_tx, host_id, HostEventKind::Frame(Box::new(frame)));
             }
+            true
          },
          Err(err) => {
             emit_state(event_tx, host_id, ConnectionState::Offline(err.to_string()));
-            loop {
-               match cmd_rx.recv() {
-                  Ok(HostCommand::Shutdown) | Err(_) => break 'outer,
-                  Ok(HostCommand::Reconnect) => {
-                     seq = 0;
-                     continue 'outer;
-                  },
-                  Ok(HostCommand::FetchProcCwd { pid, os: _os_kind }) => {
-                     let cwd = probe::collect_local_proc_cwd(pid);
-                     let _ = event_tx.send(HostEvent::ProcCwd { host_id, pid, cwd });
-                  },
-               }
-            }
+            false
          },
-      }
+      };
 
       loop {
-         match cmd_rx.recv_timeout(interval) {
+         let cmd = if online {
+            cmd_rx.recv_timeout(interval)
+         } else {
+            cmd_rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+         };
+         match cmd {
             Ok(HostCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => break 'outer,
             Ok(HostCommand::Reconnect) => {
                seq = 0;
+               cache = probe::LocalProbeCache::default();
                continue 'outer;
             },
+            Ok(HostCommand::SetInterval(next)) => interval = next,
             Ok(HostCommand::FetchProcCwd { pid, os: _os_kind }) => {
-               let cwd = probe::collect_local_proc_cwd(pid);
-               let _ = event_tx.send(HostEvent::ProcCwd { host_id, pid, cwd });
+               send_cwd(event_tx, host_id, pid, probe::collect_local_proc_cwd(pid));
             },
             Err(RecvTimeoutError::Timeout) => {
                seq = seq.wrapping_add(1);
-               if let Ok(frame) = probe::collect_local_frame(seq) {
-                  let _ = event_tx.send(HostEvent::Frame {
-                     host_id,
-                     frame: Box::new(frame),
-                  });
+               let ms = u64::try_from(interval.as_millis()).unwrap_or(1000).max(100);
+               if let Ok(frame) = probe::collect_local_frame(seq, ms, &mut cache) {
+                  emit(event_tx, host_id, HostEventKind::Frame(Box::new(frame)));
                }
             },
          }
@@ -251,338 +427,118 @@ fn run_remote_host(
    cmd_rx: &Receiver<HostCommand>,
    interval: Duration,
 ) {
-   let interval_ms = u64::try_from(interval.as_millis()).unwrap_or(u64::MAX);
-   let stale_after = interval.saturating_mul(3);
+   let mut interval_ms = u64::try_from(interval.as_millis()).unwrap_or(u64::MAX);
+   let mut stale_after = interval.saturating_mul(3).max(Duration::from_secs(3));
    let poll = Duration::from_millis(POLL_INTERVAL_MS);
-   let jitter = Duration::from_millis((host_id.wrapping_mul(137) & 0x1FF) as u64);
-   let stderr_buf = Arc::new(Mutex::new(String::new()));
-
-   let mut state = RemoteState {
-      handle:        None,
-      reader_rx:     None,
-      attempt:       0,
-      is_online:     false,
-      is_stale:      false,
-      gave_up:       false,
-      last_rtt:      None,
-      last_frame_at: None,
-      next_spawn_at: Instant::now(),
-   };
-
-   emit_state(event_tx, host_id, ConnectionState::Connecting);
+   let mut worker = RemoteWorker::new(host_id, spec, event_tx);
+   worker.emit_state(ConnectionState::Connecting);
 
    loop {
       let now = Instant::now();
-
-      if !state.gave_up && state.handle.is_none() && now >= state.next_spawn_at {
-         spawn_or_backoff_remote(
-            &mut state,
-            spec,
-            interval_ms,
-            &stderr_buf,
-            event_tx,
-            host_id,
-            jitter,
-         );
+      if !worker.gave_up && worker.handle.is_none() && now >= worker.next_spawn_at {
+         worker.spawn_or_backoff(interval_ms);
       }
 
-      if state.gave_up {
-         match cmd_rx.recv() {
-            Ok(HostCommand::Shutdown) | Err(_) => break,
-            Ok(HostCommand::Reconnect) => {
-               state.gave_up = false;
-               state.attempt = 0;
-               state.next_spawn_at = Instant::now();
-               emit_state(event_tx, host_id, ConnectionState::Connecting);
-            },
-            Ok(HostCommand::FetchProcCwd { pid, os: os_kind }) => {
-               spawn_cwd_worker(host_id, spec.clone(), event_tx.clone(), pid, os_kind);
-            },
-         }
-         continue;
-      }
-
-      let timeout = if state.handle.is_some() {
-         poll
+      let cmd = if worker.gave_up {
+         cmd_rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
       } else {
-         state.next_spawn_at.saturating_duration_since(now)
+         let timeout = if worker.handle.is_some() {
+            poll
+         } else {
+            worker.next_spawn_at.saturating_duration_since(now)
+         };
+         cmd_rx.recv_timeout(timeout)
       };
 
-      match cmd_rx.recv_timeout(timeout) {
+      match cmd {
          Ok(HostCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
-            if let Some(ref mut active) = state.handle {
-               let _ = active.close();
-            }
-            state.handle = None;
+            let _ = worker.clear_session();
             break;
          },
-         Ok(HostCommand::Reconnect) => {
-            if let Some(ref mut active) = state.handle {
-               let _ = active.close();
+         Ok(HostCommand::Reconnect) => worker.reset_for_reconnect(spec.transport),
+         Ok(HostCommand::SetInterval(next)) => {
+            interval_ms = u64::try_from(next.as_millis()).unwrap_or(u64::MAX);
+            stale_after = next.saturating_mul(3).max(Duration::from_secs(3));
+            if worker.handle.is_some() {
+               worker.reset_for_reconnect(worker.active_transport);
             }
-            state.handle = None;
-            state.reader_rx = None;
-            state.attempt = 0;
-            state.is_online = false;
-            state.is_stale = false;
-            state.gave_up = false;
-            state.last_rtt = None;
-            state.last_frame_at = None;
-            state.next_spawn_at = Instant::now();
-            emit_state(event_tx, host_id, ConnectionState::Connecting);
          },
          Ok(HostCommand::FetchProcCwd { pid, os: os_kind }) => {
-            dispatch_cwd_fetch(state.handle.as_ref(), host_id, spec, event_tx, pid, os_kind);
-         },
-         Err(RecvTimeoutError::Timeout) => {
-            handle_remote_timeout(
-               &mut state,
-               event_tx,
+            dispatch_cwd_fetch(
+               worker.handle.as_ref(),
+               worker.active_transport,
                host_id,
-               &stderr_buf,
-               jitter,
-               stale_after,
+               spec,
+               event_tx,
+               pid,
+               os_kind,
             );
          },
+         Err(RecvTimeoutError::Timeout) => worker.handle_timeout(stale_after),
       }
    }
 }
 
-fn spawn_or_backoff_remote(
-   state: &mut RemoteState,
-   spec: &HostSpec,
-   interval_ms: u64,
-   stderr_buf: &Arc<Mutex<String>>,
-   event_tx: &Sender<HostEvent>,
-   host_id: HostId,
-   jitter: Duration,
-) {
-   if let Ok(mut guard) = stderr_buf.lock() {
-      guard.clear();
-   }
-   match spawn_remote_session(spec, interval_ms, Arc::clone(stderr_buf)) {
-      Ok((new_handle, new_reader_rx)) => {
-         state.handle = Some(new_handle);
-         state.reader_rx = Some(new_reader_rx);
-         state.last_rtt = None;
-         state.last_frame_at = None;
-         state.is_online = false;
-         state.is_stale = false;
-      },
-      Err(err_msg) => {
-         state.attempt = state.attempt.saturating_add(1);
-         emit_state(event_tx, host_id, ConnectionState::Offline(err_msg));
-         if state.attempt >= MAX_RECONNECT_ATTEMPTS {
-            state.gave_up = true;
-         } else {
-            let delay = backoff_delay(state.attempt) + jitter;
-            let next_retry = Instant::now() + delay;
-            emit_state(
-               event_tx,
-               host_id,
-               ConnectionState::Reconnecting(ReconnectInfo {
-                  attempt: state.attempt,
-                  next_retry,
-               }),
-            );
-            state.next_spawn_at = next_retry;
-         }
-      },
-   }
-}
-
-fn handle_remote_timeout(
-   state: &mut RemoteState,
-   event_tx: &Sender<HostEvent>,
-   host_id: HostId,
-   stderr_buf: &Arc<Mutex<String>>,
-   jitter: Duration,
-   stale_after: Duration,
-) {
-   if state.handle.is_none() {
-      return;
-   }
-
-   let reader_done = match state.reader_rx.take() {
-      Some(reader_channel) => {
-         let done = drain_reader_events(
-            &reader_channel,
-            event_tx,
-            host_id,
-            &mut state.attempt,
-            &mut state.is_online,
-            &mut state.is_stale,
-            &mut state.last_frame_at,
-         );
-         state.reader_rx = Some(reader_channel);
-         done
-      },
-      None => true,
+fn build_remote_command(spec: &HostSpec, transport: TransportKind) -> Command {
+   let program = match transport {
+      TransportKind::Ssh => "ssh",
+      TransportKind::Qsh => "qsh",
    };
-
-   if reader_done {
-      let next_retry = handle_disconnect(state, event_tx, host_id, stderr_buf, jitter);
-      state.next_spawn_at = next_retry;
-      return;
-   }
-   if state.is_online
-      && let Some(rtt_micros) = state.handle.as_ref().and_then(RemoteHandle::rtt_micros)
-      && state.last_rtt != Some(rtt_micros)
-   {
-      state.last_rtt = Some(rtt_micros);
-      let _ = event_tx.send(HostEvent::Rtt {
-         host_id,
-         rtt_micros,
-      });
-   }
-   if state.is_online
-      && !state.is_stale
-      && let Some(last) = state.last_frame_at
-   {
-      let elapsed = Instant::now().saturating_duration_since(last);
-      if elapsed >= stale_after {
-         emit_state(event_tx, host_id, ConnectionState::Stale);
-         state.is_stale = true;
-      }
-   }
-}
-
-fn drain_reader_events(
-   reader_rx: &Receiver<StreamEvent>,
-   event_tx: &Sender<HostEvent>,
-   host_id: HostId,
-   attempt: &mut u32,
-   is_online: &mut bool,
-   is_stale: &mut bool,
-   last_frame_at: &mut Option<Instant>,
-) -> bool {
-   loop {
-      match reader_rx.try_recv() {
-         Ok(StreamEvent::Decoded(DecodedMessage::Hello(info))) => {
-            let _ = event_tx.send(HostEvent::Hello { host_id, info });
-            emit_state(event_tx, host_id, ConnectionState::Online);
-            *attempt = 0;
-            *is_online = true;
-            *is_stale = false;
-            *last_frame_at = Some(Instant::now());
-         },
-         Ok(StreamEvent::Decoded(DecodedMessage::Frame(frame))) => {
-            let _ = event_tx.send(HostEvent::Frame { host_id, frame });
-            *last_frame_at = Some(Instant::now());
-            if *is_stale {
-               emit_state(event_tx, host_id, ConnectionState::Online);
-               *is_stale = false;
-            }
-         },
-         Ok(StreamEvent::Eof) | Err(TryRecvError::Disconnected) => return true,
-         Err(TryRecvError::Empty) => return false,
-      }
-   }
-}
-
-fn handle_disconnect(
-   state: &mut RemoteState,
-   event_tx: &Sender<HostEvent>,
-   host_id: HostId,
-   stderr_buf: &Arc<Mutex<String>>,
-   jitter: Duration,
-) -> Instant {
-   let status = state.handle.as_mut().and_then(RemoteHandle::close);
-   state.handle = None;
-   state.reader_rx = None;
-   state.is_online = false;
-   state.is_stale = false;
-   state.last_rtt = None;
-   state.last_frame_at = None;
-   state.attempt = state.attempt.saturating_add(1);
-
-   let delay = backoff_delay(state.attempt) + jitter;
-   let next_retry = Instant::now() + delay;
-
-   let has_error = status.is_none_or(|exit_status| !exit_status.success());
-   let reason = if has_error {
-      stderr_reason(stderr_buf)
-   } else {
-      String::from("connection closed")
-   };
-   emit_state(event_tx, host_id, ConnectionState::Offline(reason));
-
-   if state.attempt >= MAX_RECONNECT_ATTEMPTS {
-      state.gave_up = true;
-      return next_retry;
-   }
-
-   emit_state(
-      event_tx,
-      host_id,
-      ConnectionState::Reconnecting(ReconnectInfo {
-         attempt: state.attempt,
-         next_retry,
-      }),
-   );
-
-   next_retry
-}
-
-fn build_remote_command(spec: &HostSpec) -> Command {
-   let mut command = match spec.transport {
+   let mut command = Command::new(program);
+   command.args([
+      "-T",
+      "-o",
+      "ControlMaster=no",
+      "-o",
+      "ControlPath=none",
+      "-o",
+      "BatchMode=yes",
+      "-o",
+      "ConnectTimeout=3",
+   ]);
+   match transport {
       TransportKind::Ssh => {
-         let mut cmd = Command::new("ssh");
-         cmd.arg("-T")
-            .arg("-o")
-            .arg("ControlMaster=no")
-            .arg("-o")
-            .arg("ControlPath=none")
-            .arg("-o")
-            .arg("BatchMode=yes")
-            .arg("-o")
-            .arg("ConnectTimeout=3")
-            .arg("-o")
-            .arg("ConnectionAttempts=1")
-            .arg("-o")
-            .arg("ServerAliveInterval=5")
-            .arg("-o")
-            .arg("ServerAliveCountMax=2")
-            .arg("-o")
-            .arg("ClearAllForwardings=yes");
-         cmd
+         command.args([
+            "-o",
+            "ConnectionAttempts=1",
+            "-o",
+            "ServerAliveInterval=5",
+            "-o",
+            "ServerAliveCountMax=2",
+            "-o",
+            "ClearAllForwardings=yes",
+         ]);
       },
       TransportKind::Qsh => {
-         let mut cmd = Command::new("qsh");
-         cmd.arg("-T")
-            .arg("-S")
-            .arg("none")
-            .arg("-o")
-            .arg("ControlMaster=no")
-            .arg("-o")
-            .arg("ControlPath=none")
-            .arg("-o")
-            .arg("BatchMode=yes")
-            .arg("-o")
-            .arg("ConnectTimeout=3");
-         cmd
+         command.args(["-S", "none"]);
       },
-   };
+   }
    command
       .args(&spec.ssh_args)
       .arg(spec.ssh_target())
-      .arg("sh")
-      .arg("-s");
+      .args(["sh", "-s"]);
    command
 }
 
 fn spawn_remote_session(
    spec: &HostSpec,
+   transport: TransportKind,
    interval_ms: u64,
    stderr_buf: Arc<Mutex<String>>,
-) -> Result<(RemoteHandle, Receiver<StreamEvent>), String> {
+) -> Result<(RemoteHandle, Receiver<StreamEvent>, TransportKind), String> {
    #[cfg(feature = "quicsh")]
-   if spec.transport == TransportKind::Qsh && spec.ssh_args.is_empty() {
-      return spawn_quicsh_session(spec, interval_ms, stderr_buf);
+   if transport == TransportKind::Qsh && spec.ssh_args.is_empty() {
+      if let Ok((handle, reader_rx)) =
+         spawn_quicsh_session(spec, interval_ms, Arc::clone(&stderr_buf))
+      {
+         return Ok((handle, reader_rx, TransportKind::Qsh));
+      }
+      return spawn_remote_child(spec, TransportKind::Ssh, interval_ms, stderr_buf)
+         .map(|(child, reader_rx)| (RemoteHandle::Process(child), reader_rx, TransportKind::Ssh));
    }
 
-   spawn_remote_child(spec, interval_ms, stderr_buf)
-      .map(|(child, reader_rx)| (RemoteHandle::Process(child), reader_rx))
+   spawn_remote_child(spec, transport, interval_ms, stderr_buf)
+      .map(|(child, reader_rx)| (RemoteHandle::Process(child), reader_rx, transport))
 }
 
 #[cfg(feature = "quicsh")]
@@ -592,7 +548,6 @@ fn spawn_quicsh_session(
    stderr_buf: Arc<Mutex<String>>,
 ) -> Result<(RemoteHandle, Receiver<StreamEvent>), String> {
    let options = QuicConnectOptions::new(spec.ssh_target()).connect_timeout(Duration::from_secs(3));
-
    let client = QuicClient::connect(&options).map_err(|err| format!("quicsh: {err}"))?;
    let stream = client
       .exec("sh -s")
@@ -620,7 +575,6 @@ fn spawn_quicsh_reader(
    thread::spawn(move || {
       let mut decoder = FrameDecoder::new();
       let mut pending = Vec::new();
-
       while let Ok(item) = stream.events().recv() {
          match item {
             QuicExecEvent::Stdout(chunk) => {
@@ -628,17 +582,16 @@ fn spawn_quicsh_reader(
                while let Some(pos) = pending.iter().position(|&byte| byte == b'\n') {
                   let raw_line: Vec<u8> = pending.drain(..=pos).collect();
                   let text = String::from_utf8_lossy(&raw_line);
-                  if let Some(message) = decoder.push_line(text.trim_end())
-                     && event_tx.send(StreamEvent::Decoded(message)).is_err()
+                  if let Some(msg) = decoder.push_line(text.trim_end())
+                     && event_tx.send(StreamEvent::Decoded(msg)).is_err()
                   {
                      return;
                   }
                }
             },
             QuicExecEvent::Stderr(chunk) => {
-               let text = String::from_utf8_lossy(&chunk);
                if let Ok(mut guard) = stderr_buf.lock() {
-                  for line in text.lines() {
+                  for line in String::from_utf8_lossy(&chunk).lines() {
                      push_stderr_line(&mut guard, line.trim_end());
                   }
                }
@@ -652,13 +605,13 @@ fn spawn_quicsh_reader(
             QuicExecEvent::Exit(_) => {},
          }
       }
-
       let _ = event_tx.send(StreamEvent::Eof);
    })
 }
 
 fn dispatch_cwd_fetch(
    handle: Option<&RemoteHandle>,
+   transport: TransportKind,
    host_id: HostId,
    spec: &HostSpec,
    event_tx: &Sender<HostEvent>,
@@ -671,7 +624,14 @@ fn dispatch_cwd_fetch(
       return;
    }
    let _ = handle;
-   spawn_cwd_worker(host_id, spec.clone(), event_tx.clone(), pid, os_kind);
+   spawn_cwd_worker(
+      host_id,
+      spec.clone(),
+      transport,
+      event_tx.clone(),
+      pid,
+      os_kind,
+   );
 }
 
 #[cfg(feature = "quicsh")]
@@ -683,24 +643,15 @@ fn spawn_quicsh_cwd_worker(
    os_kind: OsKind,
 ) {
    let Ok(stream) = client.exec("sh -s") else {
-      let _ = event_tx.send(HostEvent::ProcCwd {
-         host_id,
-         pid,
-         cwd: None,
-      });
+      send_cwd(&event_tx, host_id, pid, None);
       return;
    };
    let mut cmd = probe::cwd_probe_command(os_kind, pid);
    cmd.push('\n');
    if stream.write_stdin(cmd.as_bytes()).is_err() || stream.close_stdin().is_err() {
-      let _ = event_tx.send(HostEvent::ProcCwd {
-         host_id,
-         pid,
-         cwd: None,
-      });
+      send_cwd(&event_tx, host_id, pid, None);
       return;
    }
-
    thread::spawn(move || {
       let deadline = Instant::now() + Duration::from_secs(3);
       let mut out = Vec::new();
@@ -720,40 +671,34 @@ fn spawn_quicsh_cwd_worker(
          .map(str::trim)
          .find(|line| !line.is_empty())
          .map(str::to_owned);
-      let _ = event_tx.send(HostEvent::ProcCwd { host_id, pid, cwd });
+      send_cwd(&event_tx, host_id, pid, cwd);
    });
 }
 
 fn spawn_remote_child(
    spec: &HostSpec,
+   transport: TransportKind,
    interval_ms: u64,
    stderr_buf: Arc<Mutex<String>>,
 ) -> Result<(Child, Receiver<StreamEvent>), String> {
-   let mut command = build_remote_command(spec);
-   command
+   let mut command = build_remote_command(spec, transport);
+   let mut child = command
       .stdin(Stdio::piped())
       .stdout(Stdio::piped())
-      .stderr(Stdio::piped());
-
-   let mut child = command
+      .stderr(Stdio::piped())
       .spawn()
-      .map_err(|err| format!("spawn {} failed: {err}", spec.transport))?;
+      .map_err(|err| format!("spawn {transport} failed: {err}"))?;
 
    if let Some(mut stdin) = child.stdin.take() {
       let script = probe::bootstrap_script(interval_ms);
       let _ = stdin.write_all(script.as_bytes());
       let _ = stdin.flush();
    }
-
-   let stdout = child.stdout.take();
-   let stderr = child.stderr.take();
-
-   if let Some(stderr_handle) = stderr {
+   if let Some(stderr_handle) = child.stderr.take() {
       let _ = spawn_stderr_reader(stderr_handle, stderr_buf);
    }
-
    let (stream_tx, stream_rx) = mpsc::channel();
-   match stdout {
+   match child.stdout.take() {
       Some(stdout_handle) => {
          let _ = spawn_stdout_reader(stdout_handle, stream_tx);
       },
@@ -761,7 +706,6 @@ fn spawn_remote_child(
          let _ = stream_tx.send(StreamEvent::Eof);
       },
    }
-
    Ok((child, stream_rx))
 }
 
@@ -778,9 +722,8 @@ fn spawn_stdout_reader(stdout: ChildStdout, event_tx: Sender<StreamEvent>) -> Jo
                break;
             },
             Ok(_) => {
-               let trimmed = line.trim_end();
-               if let Some(message) = decoder.push_line(trimmed)
-                  && event_tx.send(StreamEvent::Decoded(message)).is_err()
+               if let Some(msg) = decoder.push_line(line.trim_end())
+                  && event_tx.send(StreamEvent::Decoded(msg)).is_err()
                {
                   break;
                }
@@ -792,24 +735,11 @@ fn spawn_stdout_reader(stdout: ChildStdout, event_tx: Sender<StreamEvent>) -> Jo
 
 fn spawn_stderr_reader(stderr: ChildStderr, buffer: Arc<Mutex<String>>) -> JoinHandle<()> {
    thread::spawn(move || {
-      let mut reader = BufReader::new(stderr);
-      let mut line = String::new();
-      loop {
-         line.clear();
-         match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {
-               let trimmed = line.trim_end();
-               if trimmed.is_empty() {
-                  continue;
-               }
-               if let Ok(mut guard) = buffer.lock() {
-                  push_stderr_line(&mut guard, trimmed);
-               } else {
-                  break;
-               }
-            },
-         }
+      for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+         let Ok(mut guard) = buffer.lock() else {
+            break;
+         };
+         push_stderr_line(&mut guard, line.trim_end());
       }
    })
 }
@@ -823,8 +753,7 @@ fn push_stderr_line(buffer: &mut String, line: &str) {
    }
    buffer.push_str(line);
    if buffer.len() > STDERR_CAP {
-      let excess = buffer.len() - STDERR_CAP;
-      let mut start = excess;
+      let mut start = buffer.len() - STDERR_CAP;
       while start < buffer.len() && !buffer.is_char_boundary(start) {
          start += 1;
       }
@@ -833,70 +762,50 @@ fn push_stderr_line(buffer: &mut String, line: &str) {
 }
 
 fn stderr_reason(buffer: &Arc<Mutex<String>>) -> String {
-   buffer.lock().map_or_else(
-      |_| String::from("ssh exited with error"),
-      |guard| {
-         let trimmed = guard.trim();
-         if trimmed.is_empty() {
-            String::from("ssh exited with error")
-         } else {
-            trimmed.to_owned()
-         }
-      },
-   )
+   buffer
+      .lock()
+      .ok()
+      .map(|guard| guard.trim().to_owned())
+      .filter(|text| !text.is_empty())
+      .unwrap_or_else(|| String::from("ssh exited with error"))
 }
 
 fn spawn_cwd_worker(
    host_id: HostId,
    spec: HostSpec,
+   transport: TransportKind,
    event_tx: Sender<HostEvent>,
    pid: u32,
    os_kind: OsKind,
 ) {
    thread::spawn(move || {
-      let mut command = build_remote_command(&spec);
-      command
+      let mut command = build_remote_command(&spec, transport);
+      let Ok(mut child) = command
          .stdin(Stdio::piped())
          .stdout(Stdio::piped())
-         .stderr(Stdio::null());
-
-      let Ok(mut child) = command.spawn() else {
-         let _ = event_tx.send(HostEvent::ProcCwd {
-            host_id,
-            pid,
-            cwd: None,
-         });
+         .stderr(Stdio::null())
+         .spawn()
+      else {
+         send_cwd(&event_tx, host_id, pid, None);
          return;
       };
-
       if let Some(mut stdin) = child.stdin.take() {
          let cmd = probe::cwd_probe_command(os_kind, pid);
          let _ = stdin.write_all(cmd.as_bytes());
          let _ = stdin.write_all(b"\n");
          let _ = stdin.flush();
       }
-
-      let mut cwd: Option<String> = None;
-      if let Some(stdout_handle) = child.stdout.take() {
-         let mut reader = BufReader::new(stdout_handle);
-         let mut line = String::new();
-         loop {
-            line.clear();
-            match reader.read_line(&mut line) {
-               Ok(0) | Err(_) => break,
-               Ok(_) => {
-                  let trimmed = line.trim_end();
-                  if !trimmed.is_empty() {
-                     cwd = Some(trimmed.to_owned());
-                     break;
-                  }
-               },
-            }
-         }
-      }
-
+      let cwd = child.stdout.take().and_then(|stdout_handle| {
+         BufReader::new(stdout_handle)
+            .lines()
+            .map_while(Result::ok)
+            .find_map(|line| {
+               let trimmed = line.trim();
+               (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            })
+      });
       let _ = child.wait();
-      let _ = event_tx.send(HostEvent::ProcCwd { host_id, pid, cwd });
+      send_cwd(&event_tx, host_id, pid, cwd);
    });
 }
 
@@ -909,13 +818,7 @@ fn reap_child(child: &mut Child) -> Option<ExitStatus> {
 }
 
 const fn backoff_delay(attempt: u32) -> Duration {
-   let shift = if attempt <= 1 {
-      0
-   } else {
-      let raw_shift = attempt - 1;
-      if raw_shift > 5 { 5 } else { raw_shift }
-   };
-   let secs = 1_u64 << shift;
-   let capped = if secs > 30 { 30 } else { secs };
-   Duration::from_secs(capped)
+   let shift = attempt.saturating_sub(1);
+   let secs = 1_u64 << if shift > 5 { 5 } else { shift };
+   Duration::from_secs(if secs > 30 { 30 } else { secs })
 }

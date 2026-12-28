@@ -7,41 +7,71 @@ use std::{
    time::Instant,
 };
 
-use crate::types::{
-   CpuBreakdown,
-   DiskIoRate,
-   GpuPowerState,
-   HostHistory,
-   HostInfo,
-   HostSnapshot,
-   MemMetrics,
-   NetInterfaceRate,
-   ProcRow,
-   ProcSortKey,
-   RawCpuSample,
-   RawCpuTicks,
-   RawDiskDev,
-   RawFrame,
-   RawGpu,
-   RawMemSample,
-   RawNetDev,
-   RawProc,
-   RawSensor,
+use crate::{
+   parser::parent_block_name,
+   types::{
+      CpuBreakdown,
+      DiskIoRate,
+      GpuPowerState,
+      HostHistory,
+      HostInfo,
+      HostSnapshot,
+      MemMetrics,
+      NetInterfaceRate,
+      ProcRow,
+      ProcSortKey,
+      RawCpuSample,
+      RawCpuTicks,
+      RawDiskDev,
+      RawFrame,
+      RawGpu,
+      RawMemSample,
+      RawNetDev,
+      RawProc,
+      RawSensor,
+      RingBuf,
+   },
 };
 
 const TENTHS_MAX: u16 = 1000;
 const TEMP_MIN_MILLI: i32 = -40_000;
 const TEMP_MAX_MILLI: i32 = 150_000;
 
-const CPU_CHIP_PREFERRED: [&str; 6] = [
+const CPU_CHIP_PREFERRED: [&str; 13] = [
    "k10temp",
    "zenpower",
    "coretemp",
    "cpu_thermal",
+   "apm_xgene",
+   "ampere",
+   "sbtsi",
+   "ibmpowernv",
+   "scpi_sensors",
+   "bcm2835_thermal",
+   "x86_pkg_temp",
    "acpi",
    "acpitz",
 ];
-const CPU_LABEL_PREFERRED: [&str; 4] = ["tctl", "tdie", "package", "cpu"];
+const CPU_LABEL_PREFERRED: [&str; 5] = ["tctl", "tdie", "package", "cpu", "soc"];
+const NON_CPU_CHIPS: [&str; 17] = [
+   "nvme",
+   "drivetemp",
+   "amdgpu",
+   "nouveau",
+   "radeon",
+   "iwlwifi",
+   "bnxt",
+   "i350",
+   "igb",
+   "ixgbe",
+   "mlx",
+   "mt79",
+   "ath",
+   "spd5118",
+   "jc42",
+   "ucsi",
+   "bat",
+];
 
 #[derive(Debug, Default)]
 pub struct HostMetrics {
@@ -94,6 +124,7 @@ impl HostMetrics {
          seq: _seq,
          received_at,
          cpu,
+         cpu_freq_khz,
          mem: raw_mem,
          load,
          net,
@@ -116,30 +147,40 @@ impl HostMetrics {
       let mem = raw_mem
          .as_ref()
          .map_or_else(MemMetrics::default, mem_metrics);
-      let (net_interfaces, net_inbound_bps, net_outbound_bps) =
-         net_rates(&net, &self.previous_net_devs, elapsed_ms);
+      let (
+         net_interfaces,
+         net_inbound_bps,
+         net_outbound_bps,
+         net_inbound_bytes,
+         net_outbound_bytes,
+      ) = net_rates(&net, &self.previous_net_devs, elapsed_ms);
       let (disk_io, disk_total_read_bps, disk_total_write_bps) =
          disk_rates(&disks, &self.previous_disk_devs, elapsed_ms);
       let cpu_temp_milli = select_cpu_temp(&sensors);
-      let gpu_tenths = max_active_gpu_tenths(&gpus);
+      let mut sorted_gpus = gpus;
+      sort_gpus(&mut sorted_gpus);
+      let gpu_tenths = max_active_gpu_tenths(&sorted_gpus);
 
       self.update_previous(cpu, net, disks, received_at);
 
       let snapshot = HostSnapshot {
          cpu_total,
          cpu_cores_tenths,
+         cpu_freq_khz,
          mem,
          load: load.unwrap_or_default(),
          net: net_interfaces,
          net_total_rx_bps: net_inbound_bps,
          net_total_tx_bps: net_outbound_bps,
+         net_total_rx_bytes: net_inbound_bytes,
+         net_total_tx_bytes: net_outbound_bytes,
          disks: disk_io,
          disk_total_read_bps,
          disk_total_write_bps,
          mounts,
          sensors,
          cpu_temp_milli,
-         gpus,
+         gpus: sorted_gpus,
          procs,
          updated_at: received_at,
       };
@@ -173,23 +214,49 @@ impl HostMetrics {
       self.previous_received_at = Some(received_at);
    }
 
-   const fn record_history(&mut self, snapshot: &HostSnapshot, gpu_tenths: u16) {
-      self
-         .history
-         .cpu_tenths
-         .push(snapshot.cpu_total.total_tenths);
-      self.history.mem_tenths.push(snapshot.mem.used_tenths);
-      self.history.net_rx_bps.push(snapshot.net_total_rx_bps);
-      self.history.net_tx_bps.push(snapshot.net_total_tx_bps);
-      self
-         .history
-         .disk_read_bps
-         .push(snapshot.disk_total_read_bps);
-      self
-         .history
-         .disk_write_bps
-         .push(snapshot.disk_total_write_bps);
-      self.history.gpu_tenths.push(gpu_tenths);
+   fn record_history(&mut self, snapshot: &HostSnapshot, gpu_tenths: u16) {
+      let hist = &mut self.history;
+      hist.cpu_tenths.push(snapshot.cpu_total.total_tenths);
+      if hist.core_tenths.len() != snapshot.cpu_cores_tenths.len() {
+         hist
+            .core_tenths
+            .resize_with(snapshot.cpu_cores_tenths.len(), RingBuf::new);
+      }
+      for (buf, &tenths) in hist.core_tenths.iter_mut().zip(&snapshot.cpu_cores_tenths) {
+         buf.push(tenths);
+      }
+      let mem = &snapshot.mem;
+      hist.mem_tenths.push(mem.used_tenths);
+      hist
+         .mem_avail_tenths
+         .push(scale_tenths(mem.available_bytes, mem.total_bytes));
+      hist.mem_cached_tenths.push(scale_tenths(
+         mem.cached_bytes.saturating_add(mem.buffers_bytes),
+         mem.total_bytes,
+      ));
+      hist
+         .mem_free_tenths
+         .push(scale_tenths(mem.free_bytes, mem.total_bytes));
+      hist
+         .mem_swap_tenths
+         .push(scale_tenths(mem.swap_used_bytes, mem.swap_total_bytes));
+      hist.net_rx_bps.push(snapshot.net_total_rx_bps);
+      hist.net_tx_bps.push(snapshot.net_total_tx_bps);
+      for iface in snapshot.net.iter().filter(|dev| !is_loopback(&dev.name)) {
+         hist
+            .net_iface_rx_bps
+            .entry(iface.name.clone())
+            .or_default()
+            .push(iface.rx_bytes_per_sec);
+         hist
+            .net_iface_tx_bps
+            .entry(iface.name.clone())
+            .or_default()
+            .push(iface.tx_bytes_per_sec);
+      }
+      hist.disk_read_bps.push(snapshot.disk_total_read_bps);
+      hist.disk_write_bps.push(snapshot.disk_total_write_bps);
+      hist.gpu_tenths.push(gpu_tenths);
    }
 }
 
@@ -231,18 +298,6 @@ fn cpu_metrics(
    }
 }
 
-const fn counter_delta(current: u64, previous: u64) -> u64 {
-   match current.checked_sub(previous) {
-      Some(delta) => delta,
-      None => 0,
-   }
-}
-
-#[expect(
-   clippy::integer_division,
-   clippy::integer_division_remainder_used,
-   reason = "fixed-point tenths scaling"
-)]
 fn scale_tenths(delta: u64, total_delta: u64) -> u16 {
    if total_delta == 0 {
       return 0;
@@ -256,22 +311,23 @@ fn scale_ticks(current: &RawCpuTicks, previous: Option<&RawCpuTicks>) -> CpuBrea
    let Some(old) = previous else {
       return CpuBreakdown::default();
    };
-   let total_delta = counter_delta(current.total(), old.total());
+   let total_delta = current.total().saturating_sub(old.total());
    if total_delta == 0 {
       return CpuBreakdown::default();
    }
-   let idle_delta = counter_delta(current.idle_all(), old.idle_all());
-   let busy_delta = total_delta.saturating_sub(idle_delta);
-   let irq_delta = counter_delta(current.irq, old.irq)
-      .saturating_add(counter_delta(current.softirq, old.softirq));
+   let busy_delta = total_delta.saturating_sub(current.idle_all().saturating_sub(old.idle_all()));
+   let irq_delta = current
+      .irq
+      .saturating_sub(old.irq)
+      .saturating_add(current.softirq.saturating_sub(old.softirq));
    CpuBreakdown {
       total_tenths:  scale_tenths(busy_delta, total_delta),
-      user_tenths:   scale_tenths(counter_delta(current.user, old.user), total_delta),
-      system_tenths: scale_tenths(counter_delta(current.system, old.system), total_delta),
-      iowait_tenths: scale_tenths(counter_delta(current.iowait, old.iowait), total_delta),
-      nice_tenths:   scale_tenths(counter_delta(current.nice, old.nice), total_delta),
+      user_tenths:   scale_tenths(current.user.saturating_sub(old.user), total_delta),
+      system_tenths: scale_tenths(current.system.saturating_sub(old.system), total_delta),
+      iowait_tenths: scale_tenths(current.iowait.saturating_sub(old.iowait), total_delta),
+      nice_tenths:   scale_tenths(current.nice.saturating_sub(old.nice), total_delta),
       irq_tenths:    scale_tenths(irq_delta, total_delta),
-      steal_tenths:  scale_tenths(counter_delta(current.steal, old.steal), total_delta),
+      steal_tenths:  scale_tenths(current.steal.saturating_sub(old.steal), total_delta),
    }
 }
 
@@ -299,6 +355,7 @@ fn mem_metrics(sample: &RawMemSample) -> MemMetrics {
             total_bytes,
             used_bytes: used,
             available_bytes: total_bytes.saturating_sub(used),
+            free_bytes,
             cached_bytes,
             buffers_bytes,
             swap_total_bytes,
@@ -314,7 +371,7 @@ fn mem_metrics(sample: &RawMemSample) -> MemMetrics {
          compressed_pages,
          inactive_pages,
          speculative_pages: _speculative_pages,
-         free_pages: _free_pages,
+         free_pages,
          swap_total_bytes,
          swap_used_bytes,
       } => {
@@ -326,6 +383,7 @@ fn mem_metrics(sample: &RawMemSample) -> MemMetrics {
             total_bytes,
             used_bytes: used,
             available_bytes: total_bytes.saturating_sub(used),
+            free_bytes: free_pages.saturating_mul(page_size),
             cached_bytes: inactive_pages.saturating_mul(page_size),
             buffers_bytes: 0,
             swap_total_bytes,
@@ -336,11 +394,6 @@ fn mem_metrics(sample: &RawMemSample) -> MemMetrics {
    }
 }
 
-#[expect(
-   clippy::integer_division,
-   clippy::integer_division_remainder_used,
-   reason = "bytes per second from elapsed milliseconds"
-)]
 fn bytes_per_sec(delta_bytes: u64, elapsed_ms: u128) -> u64 {
    if elapsed_ms == 0 {
       return 0;
@@ -357,26 +410,24 @@ fn net_rates(
    current: &[RawNetDev],
    previous: &HashMap<String, (u64, u64)>,
    elapsed_ms: u128,
-) -> (Vec<NetInterfaceRate>, u64, u64) {
+) -> (Vec<NetInterfaceRate>, u64, u64, u64, u64) {
    let mut rates = Vec::with_capacity(current.len());
-   let mut total_rx = 0_u64;
-   let mut total_tx = 0_u64;
+   let (mut total_rx, mut total_tx, mut inbound_bytes, mut outbound_bytes) =
+      (0_u64, 0_u64, 0_u64, 0_u64);
    for dev in current {
-      let old = previous.get(&dev.name).copied();
-      let (rx_delta, tx_delta) = match old {
-         Some((rx_previous, tx_previous)) => {
-            (
-               dev.rx_bytes.saturating_sub(rx_previous),
-               dev.tx_bytes.saturating_sub(tx_previous),
-            )
-         },
-         None => (0, 0),
-      };
+      let (rx_delta, tx_delta) = previous.get(&dev.name).copied().map_or((0, 0), |(rx, tx)| {
+         (
+            dev.rx_bytes.saturating_sub(rx),
+            dev.tx_bytes.saturating_sub(tx),
+         )
+      });
       let rx_bps = bytes_per_sec(rx_delta, elapsed_ms);
       let tx_bps = bytes_per_sec(tx_delta, elapsed_ms);
       if !is_loopback(&dev.name) {
          total_rx = total_rx.saturating_add(rx_bps);
          total_tx = total_tx.saturating_add(tx_bps);
+         inbound_bytes = inbound_bytes.saturating_add(dev.rx_bytes);
+         outbound_bytes = outbound_bytes.saturating_add(dev.tx_bytes);
       }
       rates.push(NetInterfaceRate {
          name:             dev.name.clone(),
@@ -387,28 +438,13 @@ fn net_rates(
       });
    }
    rates.sort_by(|left, right| {
-      let left_activity = left.rx_bytes_per_sec.saturating_add(left.tx_bytes_per_sec);
-      let right_activity = right
+      right
          .rx_bytes_per_sec
-         .saturating_add(right.tx_bytes_per_sec);
-      right_activity
-         .cmp(&left_activity)
+         .saturating_add(right.tx_bytes_per_sec)
+         .cmp(&left.rx_bytes_per_sec.saturating_add(left.tx_bytes_per_sec))
          .then_with(|| left.name.cmp(&right.name))
    });
-   (rates, total_rx, total_tx)
-}
-
-fn is_virtual_disk(name: &str) -> bool {
-   name.starts_with("loop") || name.starts_with("ram") || name.starts_with("zram")
-}
-
-fn disk_parent_present(name: &str, names: &HashSet<String>) -> bool {
-   let trimmed = name.trim_end_matches(|character: char| character.is_ascii_digit());
-   if trimmed.len() == name.len() {
-      return false;
-   }
-   let parent = trimmed.strip_suffix('p').unwrap_or(trimmed);
-   !parent.is_empty() && names.contains(parent)
+   (rates, total_rx, total_tx, inbound_bytes, outbound_bytes)
 }
 
 fn disk_rates(
@@ -416,43 +452,70 @@ fn disk_rates(
    previous: &HashMap<String, (u64, u64, u64)>,
    elapsed_ms: u128,
 ) -> (Vec<DiskIoRate>, u64, u64) {
-   let names: HashSet<String> = current.iter().map(|dev| dev.name.clone()).collect();
+   let names: HashSet<&str> = current.iter().map(|dev| dev.name.as_str()).collect();
    let mut rates = Vec::new();
-   let mut total_read = 0_u64;
-   let mut total_write = 0_u64;
+   let (mut total_read, mut total_write) = (0_u64, 0_u64);
    for dev in current {
-      if is_virtual_disk(&dev.name) || disk_parent_present(&dev.name, &names) {
+      let is_virtual = dev.name.starts_with("loop")
+         || dev.name.starts_with("ram")
+         || dev.name.starts_with("zram");
+      if is_virtual || parent_block_name(&dev.name).is_some_and(|parent| names.contains(parent)) {
          continue;
       }
-      let old = previous.get(&dev.name).copied();
-      let (read_delta, write_delta, io_delta) = match old {
-         Some((read_previous, write_previous, io_previous)) => {
-            (
-               dev.read_bytes.saturating_sub(read_previous),
-               dev.write_bytes.saturating_sub(write_previous),
-               dev.io_ms.saturating_sub(io_previous),
-            )
-         },
-         None => (0, 0, 0),
-      };
+      let (read_delta, write_delta, io_delta) =
+         previous
+            .get(&dev.name)
+            .copied()
+            .map_or((0, 0, 0), |(rd, wr, io)| {
+               (
+                  dev.read_bytes.saturating_sub(rd),
+                  dev.write_bytes.saturating_sub(wr),
+                  dev.io_ms.saturating_sub(io),
+               )
+            });
       let read_bps = bytes_per_sec(read_delta, elapsed_ms);
       let write_bps = bytes_per_sec(write_delta, elapsed_ms);
       let busy_tenths = if elapsed_ms == 0 {
          0
       } else {
-         let elapsed = u64::try_from(elapsed_ms).unwrap_or(u64::MAX);
-         scale_tenths(io_delta, elapsed)
+         scale_tenths(io_delta, u64::try_from(elapsed_ms).unwrap_or(u64::MAX))
       };
       total_read = total_read.saturating_add(read_bps);
       total_write = total_write.saturating_add(write_bps);
       rates.push(DiskIoRate {
          name: dev.name.clone(),
+         label: dev.label.clone(),
+         model: dev.model.clone(),
          read_bytes_per_sec: read_bps,
          write_bytes_per_sec: write_bps,
          busy_tenths,
       });
    }
+   rates.sort_by(|left, right| {
+      left
+         .label
+         .as_deref()
+         .unwrap_or(&left.name)
+         .cmp(right.label.as_deref().unwrap_or(&right.name))
+         .then_with(|| left.name.cmp(&right.name))
+   });
    (rates, total_read, total_write)
+}
+
+fn sort_gpus(gpus: &mut [RawGpu]) {
+   gpus.sort_by(|left, right| {
+      let left_active = left.power_state == GpuPowerState::Active;
+      let right_active = right.power_state == GpuPowerState::Active;
+      right_active
+         .cmp(&left_active)
+         .then_with(|| {
+            right
+               .vram_total_bytes
+               .unwrap_or(0)
+               .cmp(&left.vram_total_bytes.unwrap_or(0))
+         })
+         .then_with(|| left.index.cmp(&right.index))
+   });
 }
 
 fn max_active_gpu_tenths(gpus: &[RawGpu]) -> u16 {
@@ -473,36 +536,44 @@ fn sensor_score(sensor: &RawSensor) -> Option<usize> {
    let label_position = CPU_LABEL_PREFERRED
       .into_iter()
       .position(|preferred| label.contains(preferred));
+   let label_stride = CPU_LABEL_PREFERRED.len() + 1;
    match (chip_position, label_position) {
-      (Some(chip_rank), Some(label_rank)) => Some(chip_rank * 4 + label_rank),
-      (Some(chip_rank), None) => Some(chip_rank * 4 + 4),
-      (None, Some(label_rank)) => Some(label_rank + 24),
+      (Some(chip_rank), Some(label_rank)) => Some(chip_rank * label_stride + label_rank),
+      (Some(chip_rank), None) => Some(chip_rank * label_stride + CPU_LABEL_PREFERRED.len()),
+      (None, Some(label_rank)) => Some(CPU_CHIP_PREFERRED.len() * label_stride + label_rank),
       (None, None) => None,
    }
 }
 
+fn is_non_cpu_chip(chip: &str) -> bool {
+   let lowered = chip.to_ascii_lowercase();
+   NON_CPU_CHIPS
+      .into_iter()
+      .any(|pattern| lowered.contains(pattern))
+}
+
 fn select_cpu_temp(sensors: &[RawSensor]) -> Option<i32> {
-   let mut best: Option<(usize, i32)> = None;
-   let mut fallback: Option<i32> = None;
-   for sensor in sensors {
-      if sensor.temp_milli < TEMP_MIN_MILLI || sensor.temp_milli > TEMP_MAX_MILLI {
-         continue;
+   let (mut best, mut fallback): (Option<(usize, i32)>, Option<i32>) = (None, None);
+   for sensor in sensors
+      .iter()
+      .filter(|item| (TEMP_MIN_MILLI..=TEMP_MAX_MILLI).contains(&item.temp_milli))
+   {
+      if !is_non_cpu_chip(&sensor.chip) {
+         fallback = Some(fallback.map_or(sensor.temp_milli, |cur| cur.max(sensor.temp_milli)));
       }
-      fallback = Some(fallback.map_or(sensor.temp_milli, |current| current.max(sensor.temp_milli)));
-      if let Some(score) = sensor_score(sensor) {
-         let replace = match best {
-            Some((best_score, _)) => score < best_score,
-            None => true,
-         };
-         if replace {
-            best = Some((score, sensor.temp_milli));
-         }
+      if let Some(score) = sensor_score(sensor)
+         && best.is_none_or(|(best_score, best_temp)| {
+            score < best_score || (score == best_score && sensor.temp_milli > best_temp)
+         })
+      {
+         best = Some((score, sensor.temp_milli));
       }
    }
    best.map(|(_, temp)| temp).or(fallback)
 }
 
-fn proc_matches(proc: &RawProc, needle: &str) -> bool {
+#[must_use]
+pub fn proc_matches(proc: &RawProc, needle: &str) -> bool {
    if needle.is_empty() {
       return true;
    }
@@ -512,7 +583,8 @@ fn proc_matches(proc: &RawProc, needle: &str) -> bool {
       || proc.pid.to_string().contains(needle)
 }
 
-fn compare_procs(
+#[must_use]
+pub fn compare_procs(
    left: &RawProc,
    right: &RawProc,
    sort_key: ProcSortKey,
@@ -671,9 +743,9 @@ fn build_tree_proc_rows(
       }
    }
 
-   let ordered_roots = sorted_indices(procs, roots, sort_key, reversed);
    let mut visited = HashSet::new();
    let mut rows = Vec::new();
+   let ordered_roots = sorted_indices(procs, roots, sort_key, reversed);
    build_tree_rows(
       procs,
       &ordered_roots,
@@ -683,16 +755,18 @@ fn build_tree_proc_rows(
       &mut visited,
       &mut rows,
    );
-
-   let remaining: Vec<usize> = keep
-      .iter()
-      .copied()
-      .filter(|index| !visited.contains(index))
-      .collect();
-   let ordered_remaining = sorted_indices(procs, remaining, sort_key, reversed);
+   let remaining = sorted_indices(
+      procs,
+      keep
+         .into_iter()
+         .filter(|idx| !visited.contains(idx))
+         .collect(),
+      sort_key,
+      reversed,
+   );
    build_tree_rows(
       procs,
-      &ordered_remaining,
+      &remaining,
       &children,
       sort_key,
       reversed,
