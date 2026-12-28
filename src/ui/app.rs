@@ -1,6 +1,14 @@
 use std::{
    cmp::Ordering,
-   io,
+   env,
+   io::{
+      self,
+      Write as _,
+   },
+   process::{
+      Command,
+      ExitStatus,
+   },
    sync::mpsc::Receiver,
    time::{
       Duration,
@@ -33,14 +41,8 @@ use ratatui::{
       Position,
       Rect,
    },
-   style::Modifier,
-   text::{
-      Line,
-      Span,
-   },
+   text::Line,
    widgets::{
-      Block,
-      BorderType,
       Clear,
       Paragraph,
       TableState,
@@ -63,12 +65,15 @@ use crate::{
       DetailBox,
       DetailBoxes,
       HostEvent,
+      HostEventKind,
       HostId,
       HostSortKey,
       HostSpec,
       OsKind,
+      ProcCpuScale,
       ProcRow,
       ProcSortKey,
+      TransportKind,
    },
    ui::{
       detail::{
@@ -76,33 +81,55 @@ use crate::{
          DetailView,
          render_detail,
       },
+      fleet_procs::{
+         FleetProcEntry,
+         FleetProcHitboxes,
+         FleetProcView,
+         collect_fleet_procs,
+         render_fleet_procs,
+      },
+      format::{
+         bold_span,
+         fg_span,
+         rounded_block,
+         table_row_at,
+      },
       overview::{
          OverviewHitbox,
          OverviewView,
          SortOrder,
          render_overview,
       },
-      theme,
+      theme::Theme,
    },
 };
 
-const POLL_TIMEOUT: Duration = Duration::from_millis(50);
+const POLL_TIMEOUT: Duration = Duration::from_millis(16);
 const TOAST_TTL: Duration = Duration::from_secs(3);
 const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(400);
+const INTERVAL_STEP_MS: u64 = 100;
+const INTERVAL_MIN_MS: u64 = 100;
+const INTERVAL_MAX_MS: u64 = 60_000;
+const INTERVAL_DEBOUNCE: Duration = Duration::from_millis(350);
 
 pub struct HostRecord {
-   pub spec:       HostSpec,
-   pub state:      ConnectionState,
-   pub last_error: Option<String>,
-   pub metrics:    HostMetrics,
-   pub cwd_cache:  Option<(u32, Option<String>)>,
-   pub rtt_micros: Option<u32>,
+   pub spec:             HostSpec,
+   pub active_transport: TransportKind,
+   pub pinned:           bool,
+   pub state:            ConnectionState,
+   pub last_error:       Option<String>,
+   pub metrics:          HostMetrics,
+   pub cwd_cache:        Option<(u32, Option<String>)>,
+   pub rtt_micros:       Option<u32>,
 }
 
 impl HostRecord {
    fn new(spec: HostSpec) -> Self {
+      let active_transport = spec.transport;
       Self {
          spec,
+         active_transport,
+         pinned: false,
          state: ConnectionState::Connecting,
          last_error: None,
          metrics: HostMetrics::new(),
@@ -126,6 +153,7 @@ impl HostRecord {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Screen {
    Overview,
+   FleetProcs,
    Detail,
 }
 
@@ -145,20 +173,34 @@ struct ClickTrack {
    at:  Instant,
 }
 
-struct OverviewState {
-   selected:    usize,
-   sort_key:    HostSortKey,
-   sort_order:  SortOrder,
-   show_hidden: bool,
-   filter:      FilterInput,
-   table_state: TableState,
-   hitbox:      OverviewHitbox,
-   last_click:  Option<ClickTrack>,
+impl ClickTrack {
+   fn register(slot: &mut Option<Self>, row: usize, was_selected: bool) -> bool {
+      let now = Instant::now();
+      let is_double = slot.as_ref().is_some_and(|prev| {
+         prev.row == row && now.saturating_duration_since(prev.at) <= DOUBLE_CLICK_WINDOW
+      });
+      *slot = Some(Self { row, at: now });
+      is_double || was_selected
+   }
 }
 
+#[derive(Default)]
+struct OverviewState {
+   sort_key:     HostSortKey,
+   sort_order:   SortOrder,
+   show_hidden:  bool,
+   hide_offline: bool,
+   filter:       FilterInput,
+   table_state:  TableState,
+   hitbox:       OverviewHitbox,
+   last_click:   Option<ClickTrack>,
+}
+
+#[derive(Default)]
 struct DetailState {
    host_id:       HostId,
    boxes:         DetailBoxes,
+   net_iface:     Option<String>,
    proc_sort_key: ProcSortKey,
    proc_reversed: bool,
    proc_tree:     bool,
@@ -167,6 +209,16 @@ struct DetailState {
    inspected_pid: Option<u32>,
    hitboxes:      DetailHitboxes,
    last_click:    Option<ClickTrack>,
+}
+
+#[derive(Default)]
+struct FleetProcState {
+   sort_key:    ProcSortKey,
+   reversed:    bool,
+   filter:      FilterInput,
+   table_state: TableState,
+   hitboxes:    FleetProcHitboxes,
+   last_click:  Option<ClickTrack>,
 }
 
 struct TerminalGuard {
@@ -188,24 +240,30 @@ impl Drop for TerminalGuard {
    }
 }
 
+#[derive(Default)]
 struct AppFlags {
-   paused:    bool,
-   show_help: bool,
-   quit:      bool,
+   paused:         bool,
+   show_help:      bool,
+   quit:           bool,
+   proc_cpu_scale: ProcCpuScale,
 }
 
 pub struct App<'mgr> {
-   records:          Vec<HostRecord>,
-   manager:          &'mgr FleetManager,
-   events:           &'mgr Receiver<HostEvent>,
-   poll_interval_ms: u64,
-   screen:           Screen,
-   flags:            AppFlags,
-   needs_redraw:     bool,
-   toast:            Option<Toast>,
-   last_tick_redraw: Instant,
-   overview:         OverviewState,
-   detail:           DetailState,
+   records:             Vec<HostRecord>,
+   manager:             &'mgr FleetManager,
+   events:              &'mgr Receiver<HostEvent>,
+   poll_interval_ms:    u64,
+   pending_interval_at: Option<Instant>,
+   theme:               Theme,
+   screen:              Screen,
+   flags:               AppFlags,
+   needs_redraw:        bool,
+   toast:               Option<Toast>,
+   pending_shell:       Option<HostId>,
+   last_tick_redraw:    Instant,
+   overview:            OverviewState,
+   fleet_procs:         FleetProcState,
+   detail:              DetailState,
 }
 
 impl<'mgr> App<'mgr> {
@@ -214,66 +272,66 @@ impl<'mgr> App<'mgr> {
       manager: &'mgr FleetManager,
       events: &'mgr Receiver<HostEvent>,
    ) -> Self {
-      let records = app_config.hosts.into_iter().map(HostRecord::new).collect();
-      let show_hidden = app_config.show_hidden;
       Self {
-         records,
+         records: app_config.hosts.into_iter().map(HostRecord::new).collect(),
          manager,
          events,
          poll_interval_ms: u64::try_from(app_config.interval.as_millis()).unwrap_or(u64::MAX),
+         pending_interval_at: None,
+         theme: app_config.theme,
          screen: Screen::Overview,
-         flags: AppFlags {
-            paused:    false,
-            show_help: false,
-            quit:      false,
-         },
+         flags: AppFlags::default(),
          needs_redraw: true,
          toast: None,
+         pending_shell: None,
          last_tick_redraw: Instant::now(),
          overview: OverviewState {
-            selected: 0,
-            sort_key: HostSortKey::Name,
-            sort_order: SortOrder::Ascending,
-            show_hidden,
-            filter: FilterInput::default(),
-            table_state: TableState::default(),
-            hitbox: OverviewHitbox::default(),
-            last_click: None,
+            show_hidden: app_config.show_hidden,
+            hide_offline: app_config.hide_offline,
+            ..OverviewState::default()
          },
-         detail: DetailState {
-            host_id:       0,
-            boxes:         DetailBoxes::default(),
-            proc_sort_key: ProcSortKey::Cpu,
-            proc_reversed: false,
-            proc_tree:     false,
-            filter:        FilterInput::default(),
-            table_state:   TableState::default(),
-            inspected_pid: None,
-            hitboxes:      DetailHitboxes::default(),
-            last_click:    None,
-         },
+         fleet_procs: FleetProcState::default(),
+         detail: DetailState::default(),
       }
    }
 
    fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
       while !self.flags.quit {
+         if let Some(host_id) = self.pending_shell.take() {
+            self.run_interactive_shell(terminal, host_id)?;
+         }
          if self.drain_events() {
             self.needs_redraw = true;
          }
-         self.expire_toast();
-         if self.has_reconnecting_hosts()
-            && self.last_tick_redraw.elapsed() >= Duration::from_secs(1)
+         if self
+            .pending_interval_at
+            .is_some_and(|apply_at| Instant::now() >= apply_at)
          {
+            self.pending_interval_at = None;
+            self
+               .manager
+               .set_interval(Duration::from_millis(self.poll_interval_ms));
+         }
+         if self
+            .toast
+            .as_ref()
+            .is_some_and(|toast| Instant::now() >= toast.expires_at)
+         {
+            self.toast = None;
+            self.needs_redraw = true;
+         }
+         let has_reconnecting = self
+            .records
+            .iter()
+            .any(|rec| matches!(rec.state, ConnectionState::Reconnecting(_)));
+         if has_reconnecting && self.last_tick_redraw.elapsed() >= Duration::from_secs(1) {
             self.needs_redraw = true;
             self.last_tick_redraw = Instant::now();
          }
          if self.needs_redraw {
-            terminal.draw(|frame| self.render(frame)).map_err(|err| {
-               Error::Terminal {
-                  action: "drawing frame",
-                  cause:  err,
-               }
-            })?;
+            terminal
+               .draw(|frame| self.render(frame))
+               .map_err(|cause| term_err("drawing frame", cause))?;
             self.needs_redraw = false;
          }
          if self.handle_input()? {
@@ -281,22 +339,6 @@ impl<'mgr> App<'mgr> {
          }
       }
       Ok(())
-   }
-
-   fn has_reconnecting_hosts(&self) -> bool {
-      self
-         .records
-         .iter()
-         .any(|record| matches!(record.state, ConnectionState::Reconnecting(_)))
-   }
-
-   fn expire_toast(&mut self) {
-      if let Some(ref toast) = self.toast
-         && Instant::now() >= toast.expires_at
-      {
-         self.toast = None;
-         self.needs_redraw = true;
-      }
    }
 
    fn set_toast(&mut self, message: String) {
@@ -317,83 +359,51 @@ impl<'mgr> App<'mgr> {
    }
 
    fn apply_event(&mut self, event: HostEvent) {
-      match event {
-         HostEvent::StateChanged { host_id, state } => {
-            if let Some(record) = self.records.get_mut(host_id) {
-               match state {
-                  ConnectionState::Online => record.last_error = None,
-                  ConnectionState::Offline(ref reason) => {
-                     record.last_error = Some(reason.clone());
-                     record.rtt_micros = None;
-                  },
-                  ConnectionState::Connecting | ConnectionState::Reconnecting(_) => {
-                     record.metrics.reset_counters();
-                     record.rtt_micros = None;
-                  },
-                  ConnectionState::Stale => {},
-               }
-               record.state = state;
+      let Some(record) = self.records.get_mut(event.host_id) else {
+         return;
+      };
+      match event.kind {
+         HostEventKind::StateChanged(state) => {
+            match state {
+               ConnectionState::Online => record.last_error = None,
+               ConnectionState::Offline(ref reason) => {
+                  record.last_error = Some(reason.clone());
+                  record.rtt_micros = None;
+               },
+               ConnectionState::Connecting | ConnectionState::Reconnecting(_) => {
+                  record.metrics.reset_counters();
+                  record.rtt_micros = None;
+               },
+               ConnectionState::Stale => {},
             }
+            record.state = state;
          },
-         HostEvent::Hello { host_id, info } => {
-            if let Some(record) = self.records.get_mut(host_id) {
-               record.metrics.ingest_hello(info);
-            }
-         },
-         HostEvent::Frame { host_id, frame } => {
-            if self.flags.paused {
-               return;
-            }
-            if let Some(record) = self.records.get_mut(host_id) {
+         HostEventKind::Hello(info) => record.metrics.ingest_hello(info),
+         HostEventKind::Frame(frame) => {
+            if !self.flags.paused {
                record.metrics.ingest_frame(*frame);
             }
          },
-         HostEvent::ProcCwd { host_id, pid, cwd } => {
-            if let Some(record) = self.records.get_mut(host_id) {
-               record.cwd_cache = Some((pid, cwd));
-            }
-         },
-         HostEvent::Rtt {
-            host_id,
-            rtt_micros,
-         } => {
-            if let Some(record) = self.records.get_mut(host_id) {
-               record.rtt_micros = Some(rtt_micros);
-            }
-         },
+         HostEventKind::ProcCwd { pid, cwd } => record.cwd_cache = Some((pid, cwd)),
+         HostEventKind::Rtt(rtt_micros) => record.rtt_micros = Some(rtt_micros),
+         HostEventKind::TransportChanged(transport) => record.active_transport = transport,
       }
    }
 
    fn handle_input(&mut self) -> Result<bool> {
-      if !event::poll(POLL_TIMEOUT).map_err(|err| {
-         Error::Terminal {
-            action: "polling terminal events",
-            cause:  err,
-         }
-      })? {
+      if !event::poll(POLL_TIMEOUT).map_err(|cause| term_err("polling terminal events", cause))? {
          return Ok(false);
       }
       let mut dirty = false;
       loop {
-         match event::read().map_err(|err| {
-            Error::Terminal {
-               action: "reading terminal event",
-               cause:  err,
-            }
-         })? {
-            Event::Key(key_event) => {
-               if key_event.kind != KeyEventKind::Release {
-                  self.handle_key(key_event);
-                  dirty = true;
-               }
+         match event::read().map_err(|cause| term_err("reading terminal event", cause))? {
+            Event::Key(key_event) if key_event.kind != KeyEventKind::Release => {
+               self.handle_key(key_event);
+               dirty = true;
             },
-            Event::Mouse(mouse_event) => {
-               if self.handle_mouse(mouse_event) {
-                  dirty = true;
-               }
-            },
+            Event::Mouse(mouse_event) => dirty |= self.handle_mouse(mouse_event),
             Event::Resize(..) => dirty = true,
-            Event::FocusGained | Event::FocusLost | Event::Paste(_) => {},
+            Event::Key(_) | Event::FocusGained | Event::FocusLost | Event::Paste(_) => {},
          }
          if !event::poll(Duration::ZERO).unwrap_or(false) {
             break;
@@ -412,120 +422,143 @@ impl<'mgr> App<'mgr> {
       }
       match self.screen {
          Screen::Overview => self.handle_overview_mouse(mouse),
+         Screen::FleetProcs => self.handle_fleet_procs_mouse(mouse),
          Screen::Detail => self.handle_detail_mouse(mouse),
       }
    }
 
-   fn handle_overview_mouse(&mut self, mouse: MouseEvent) -> bool {
-      let pos = Position::new(mouse.column, mouse.row);
-      match mouse.kind {
-         MouseEventKind::ScrollDown => {
-            self.move_selection(3);
-            true
-         },
-         MouseEventKind::ScrollUp => {
-            self.move_selection(-3);
-            true
-         },
-         MouseEventKind::Down(MouseButton::Left) => {
-            let area = self.overview.hitbox.table_rows_area;
-            if !area.contains(pos) {
-               return false;
-            }
-            let row_offset = usize::from(mouse.row.saturating_sub(area.y));
-            let clicked_row = self
-               .overview
-               .hitbox
-               .scroll_offset
-               .saturating_add(row_offset);
-            let visible = self.visible_hosts();
-            if clicked_row >= visible.len() {
-               return false;
-            }
-            let now = Instant::now();
-            let is_double = self.overview.last_click.as_ref().is_some_and(|prev| {
-               prev.row == clicked_row
-                  && now.saturating_duration_since(prev.at) <= DOUBLE_CLICK_WINDOW
-            });
-            let was_selected = self.overview.selected == clicked_row;
-            self.overview.selected = clicked_row;
-            self.overview.table_state.select(Some(clicked_row));
-            self.overview.last_click = Some(ClickTrack {
-               row: clicked_row,
-               at:  now,
-            });
-            if is_double || was_selected {
-               self.try_open_detail(visible[clicked_row]);
-            }
-            true
-         },
-         MouseEventKind::Down(_)
-         | MouseEventKind::Up(_)
-         | MouseEventKind::Drag(_)
-         | MouseEventKind::Moved
-         | MouseEventKind::ScrollLeft
-         | MouseEventKind::ScrollRight => false,
+   fn handle_fleet_procs_mouse(&mut self, mouse: MouseEvent) -> bool {
+      if let Some(delta) = mouse_scroll_delta(mouse.kind) {
+         self.scroll_fleet_procs(delta);
+         return true;
       }
+      if !matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+         return false;
+      }
+      let pos = Position::new(mouse.column, mouse.row);
+      let hit = self.fleet_procs.hitboxes;
+      if hit.filter.contains(pos) {
+         self.fleet_procs.filter.active = true;
+      } else if hit.rev.contains(pos) {
+         self.fleet_procs.reversed = !self.fleet_procs.reversed;
+      } else if hit.sort.contains(pos) {
+         self.fleet_procs.sort_key = self.fleet_procs.sort_key.next();
+      } else {
+         let entries = self.current_fleet_procs().0;
+         let Some((row, activated)) = click_table_row(
+            &mut self.fleet_procs.table_state,
+            &mut self.fleet_procs.last_click,
+            hit.rows_area,
+            hit.offset,
+            pos,
+            entries.len(),
+         ) else {
+            return false;
+         };
+         if activated {
+            self.jump_to_fleet_proc(entries[row]);
+         }
+      }
+      true
+   }
+
+   fn handle_overview_mouse(&mut self, mouse: MouseEvent) -> bool {
+      if let Some(delta) = mouse_scroll_delta(mouse.kind) {
+         self.move_selection(delta);
+         return true;
+      }
+      if !matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+         return false;
+      }
+      let pos = Position::new(mouse.column, mouse.row);
+      let hit = self.overview.hitbox;
+      if hit.interval_dec.contains(pos) {
+         self.step_poll_interval(-1);
+         return true;
+      }
+      if hit.interval_inc.contains(pos) {
+         self.step_poll_interval(1);
+         return true;
+      }
+      let visible = self.visible_hosts();
+      let Some((row, activated)) = click_table_row(
+         &mut self.overview.table_state,
+         &mut self.overview.last_click,
+         hit.table_rows_area,
+         hit.scroll_offset,
+         pos,
+         visible.len(),
+      ) else {
+         return false;
+      };
+      if activated {
+         self.try_open_detail(visible[row]);
+      }
+      true
    }
 
    fn handle_detail_mouse(&mut self, mouse: MouseEvent) -> bool {
+      if let Some(delta) = mouse_scroll_delta(mouse.kind) {
+         self.scroll_proc(delta);
+         return true;
+      }
+      if !matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+         return false;
+      }
       let pos = Position::new(mouse.column, mouse.row);
-      match mouse.kind {
-         MouseEventKind::ScrollDown => {
-            self.scroll_proc(3);
-            true
-         },
-         MouseEventKind::ScrollUp => {
-            self.scroll_proc(-3);
-            true
-         },
-         MouseEventKind::Down(MouseButton::Left) => {
-            if self.detail.hitboxes.prev_host.contains(pos) {
-               self.switch_detail_host(-1);
-               return true;
-            }
-            if self.detail.hitboxes.next_host.contains(pos) {
-               self.switch_detail_host(1);
-               return true;
-            }
-            for (boxed, rect) in self.detail.hitboxes.box_toggles {
-               if rect.contains(pos) {
-                  self.detail.boxes.toggle(boxed);
-                  return true;
-               }
-            }
-            let area = self.detail.hitboxes.proc_rows_area;
-            if area.contains(pos) {
-               let row_offset = usize::from(mouse.row.saturating_sub(area.y));
-               let clicked_row = self.detail.hitboxes.proc_offset.saturating_add(row_offset);
-               let count = self.current_proc_rows().len();
-               if clicked_row >= count {
-                  return false;
-               }
-               let now = Instant::now();
-               let is_double = self.detail.last_click.as_ref().is_some_and(|prev| {
-                  prev.row == clicked_row
-                     && now.saturating_duration_since(prev.at) <= DOUBLE_CLICK_WINDOW
-               });
-               let was_selected = self.detail.table_state.selected() == Some(clicked_row);
-               self.detail.table_state.select(Some(clicked_row));
-               self.detail.last_click = Some(ClickTrack {
-                  row: clicked_row,
-                  at:  now,
-               });
-               if is_double || was_selected {
-                  self.toggle_proc_inspector();
-               }
-               return true;
-            }
-            false
-         },
-         MouseEventKind::Down(_)
-         | MouseEventKind::Up(_)
-         | MouseEventKind::Drag(_)
-         | MouseEventKind::Moved
-         | MouseEventKind::ScrollLeft
-         | MouseEventKind::ScrollRight => false,
+      let hit = self.detail.hitboxes;
+      if hit.interval_dec.contains(pos) {
+         self.step_poll_interval(-1);
+      } else if hit.interval_inc.contains(pos) {
+         self.step_poll_interval(1);
+      } else if hit.prev_host.contains(pos) {
+         self.switch_detail_host(-1);
+      } else if hit.next_host.contains(pos) {
+         self.switch_detail_host(1);
+      } else if let Some((boxed, _)) = hit
+         .box_toggles
+         .into_iter()
+         .find(|&(_, rect)| rect.contains(pos))
+      {
+         self.detail.boxes.toggle(boxed);
+      } else if hit.net_iface.contains(pos) {
+         self.cycle_net_iface(1);
+      } else if hit.proc_filter.contains(pos) {
+         self.detail.filter.active = true;
+      } else if hit.proc_tree.contains(pos) {
+         self.detail.proc_tree = !self.detail.proc_tree;
+      } else if hit.proc_rev.contains(pos) {
+         self.detail.proc_reversed = !self.detail.proc_reversed;
+      } else if hit.proc_sort.contains(pos) {
+         self.detail.proc_sort_key = self.detail.proc_sort_key.next();
+      } else {
+         let count = self.current_proc_rows().len();
+         let Some((_, activated)) = click_table_row(
+            &mut self.detail.table_state,
+            &mut self.detail.last_click,
+            hit.proc_rows_area,
+            hit.proc_offset,
+            pos,
+            count,
+         ) else {
+            return false;
+         };
+         if activated {
+            self.toggle_proc_inspector();
+         }
+      }
+      true
+   }
+
+   const fn active_filter_mut(&mut self) -> Option<&mut FilterInput> {
+      if self.overview.filter.active {
+         Some(&mut self.overview.filter)
+      } else if self.fleet_procs.filter.active {
+         Some(&mut self.fleet_procs.filter)
+      } else if self.detail.filter.active {
+         Some(&mut self.detail.filter)
+      } else {
+         None
       }
    }
 
@@ -536,93 +569,168 @@ impl<'mgr> App<'mgr> {
          }
          return;
       }
-
-      if self.overview.filter.active || self.detail.filter.active {
+      if self.active_filter_mut().is_some() {
          self.handle_filter_key(key);
          return;
       }
-
       match (key.code, key.modifiers) {
          (KeyCode::Char('q'), KeyModifiers::NONE) | (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
             self.flags.quit = true;
          },
          (KeyCode::Char(' '), _) => self.flags.paused = !self.flags.paused,
          (KeyCode::Char('?'), _) => self.flags.show_help = true,
+         (KeyCode::Char('+' | '='), _) => self.step_poll_interval(1),
+         (KeyCode::Char('-'), _) => self.step_poll_interval(-1),
          (KeyCode::Char('R'), _) => {
             self.manager.reconnect_all();
             self.set_toast(String::from("reconnecting all hosts"));
          },
-         _ => self.handle_screen_key(key),
+         _ => {
+            match self.screen {
+               Screen::Overview => self.handle_overview_key(key),
+               Screen::FleetProcs => self.handle_fleet_procs_key(key),
+               Screen::Detail => self.handle_detail_key(key),
+            }
+         },
       }
    }
 
    fn handle_filter_key(&mut self, key: KeyEvent) {
+      let Some(filter) = self.active_filter_mut() else {
+         return;
+      };
       match (key.code, key.modifiers) {
-         (KeyCode::Esc, _) => {
-            self.overview.filter.active = false;
-            self.detail.filter.active = false;
-         },
+         (KeyCode::Esc, _) => filter.active = false,
          (KeyCode::Enter, _) => {
-            self.overview.filter.active = false;
-            self.detail.filter.active = false;
-            self.overview.selected = 0;
+            filter.active = false;
+            self.overview.table_state.select(Some(0));
+            self.fleet_procs.table_state.select(Some(0));
          },
          (KeyCode::Backspace, _) => {
-            if self.overview.filter.active {
-               self.overview.filter.text.pop();
-            } else {
-               self.detail.filter.text.pop();
+            let _ = filter.text.pop();
+         },
+         (KeyCode::Char(character), _) => filter.text.push(character),
+         _ => {},
+      }
+   }
+
+   fn handle_fleet_procs_key(&mut self, key: KeyEvent) {
+      match (key.code, key.modifiers) {
+         (KeyCode::Esc | KeyCode::Backspace, _) => self.screen = Screen::Overview,
+         (KeyCode::Char('j') | KeyCode::Down, _) => self.scroll_fleet_procs(1),
+         (KeyCode::Char('k') | KeyCode::Up, _) => self.scroll_fleet_procs(-1),
+         (KeyCode::PageDown, _) => self.scroll_fleet_procs(15),
+         (KeyCode::PageUp, _) => self.scroll_fleet_procs(-15),
+         (KeyCode::Char('g'), _) => self.fleet_procs.table_state.select(Some(0)),
+         (KeyCode::Char('G'), _) => {
+            let last = self.current_fleet_procs().0.len().saturating_sub(1);
+            self.fleet_procs.table_state.select(Some(last));
+         },
+         (KeyCode::Left | KeyCode::Char('h'), _) => {
+            self.fleet_procs.sort_key = self.fleet_procs.sort_key.prev();
+         },
+         (KeyCode::Right | KeyCode::Char('l' | 's'), _) => {
+            self.fleet_procs.sort_key = self.fleet_procs.sort_key.next();
+         },
+         (KeyCode::Char('S'), _) => self.fleet_procs.reversed = !self.fleet_procs.reversed,
+         (KeyCode::Char('c'), _) => self.toggle_proc_per_core(),
+         (KeyCode::Char('/' | 'f'), _) => self.fleet_procs.filter.active = true,
+         (KeyCode::Enter, _) => {
+            if let Some(entry) = self.selected_fleet_proc() {
+               self.jump_to_fleet_proc(entry);
             }
          },
-         (KeyCode::Char(character), _) => {
-            if self.overview.filter.active {
-               self.overview.filter.text.push(character);
-            } else {
-               self.detail.filter.text.push(character);
+         (KeyCode::Char('!'), _) => {
+            if let Some(entry) = self.selected_fleet_proc() {
+               self.pending_shell = Some(entry.host_id);
             }
          },
          _ => {},
       }
    }
 
-   fn handle_screen_key(&mut self, key: KeyEvent) {
-      match self.screen {
-         Screen::Overview => self.handle_overview_key(key),
-         Screen::Detail => self.handle_detail_key(key),
-      }
+   fn selected_fleet_proc(&self) -> Option<FleetProcEntry> {
+      let entries = self.current_fleet_procs().0;
+      entries
+         .get(self.fleet_procs.table_state.selected()?)
+         .copied()
+   }
+
+   fn selected_overview_host(&self) -> Option<HostId> {
+      self
+         .visible_hosts()
+         .get(self.overview.table_state.selected().unwrap_or(0))
+         .copied()
    }
 
    fn handle_overview_key(&mut self, key: KeyEvent) {
       match (key.code, key.modifiers) {
          (KeyCode::Char('j') | KeyCode::Down, _) => self.move_selection(1),
          (KeyCode::Char('k') | KeyCode::Up, _) => self.move_selection(-1),
-         (KeyCode::Char('g'), _) => self.overview.selected = 0,
+         (KeyCode::Char('g'), _) => self.overview.table_state.select(Some(0)),
          (KeyCode::Char('G'), _) => {
-            let count = self.visible_hosts().len();
-            self.overview.selected = count.saturating_sub(1);
+            let last = self.visible_hosts().len().saturating_sub(1);
+            self.overview.table_state.select(Some(last));
          },
          (KeyCode::PageDown, _) => self.move_selection(10),
          (KeyCode::PageUp, _) => self.move_selection(-10),
          (KeyCode::Enter, _) => {
-            let visible = self.visible_hosts();
-            if let Some(host_index) = visible.get(self.overview.selected).copied() {
-               self.try_open_detail(host_index);
+            if let Some(host_id) = self.selected_overview_host() {
+               self.try_open_detail(host_id);
             }
          },
-         (KeyCode::Char('s'), _) => self.overview.sort_key = self.overview.sort_key.next(),
+         (KeyCode::Left, _) => self.overview.sort_key = self.overview.sort_key.prev(),
+         (KeyCode::Right | KeyCode::Char('s'), _) => {
+            self.overview.sort_key = self.overview.sort_key.next();
+         },
          (KeyCode::Char('S'), _) => self.overview.sort_order = self.overview.sort_order.flipped(),
-         (KeyCode::Char('/'), _) => self.overview.filter.active = true,
+         (KeyCode::Char('/' | 'f'), _) => self.overview.filter.active = true,
          (KeyCode::Char('h'), _) => self.overview.show_hidden = !self.overview.show_hidden,
+         (KeyCode::Char('o'), _) => {
+            self.overview.hide_offline = !self.overview.hide_offline;
+            let state = if self.overview.hide_offline {
+               "hiding offline hosts"
+            } else {
+               "showing offline hosts"
+            };
+            self.set_toast(String::from(state));
+         },
          (KeyCode::Char('r'), _) => {
-            let visible = self.visible_hosts();
-            if let Some(host_index) = visible.get(self.overview.selected).copied() {
-               let name = self.records[host_index].spec.name.clone();
-               self.manager.reconnect(host_index);
+            if let Some(host_id) = self.selected_overview_host() {
+               let name = self.records[host_id].spec.name.clone();
+               self.manager.reconnect(host_id);
                self.set_toast(format!("reconnecting {name}"));
+            }
+         },
+         (KeyCode::Char('p'), _) => {
+            if let Some(host_id) = self.selected_overview_host() {
+               let record = &mut self.records[host_id];
+               if !record.spec.is_local {
+                  record.pinned = !record.pinned;
+                  let verb = if record.pinned { "pinned" } else { "unpinned" };
+                  let name = record.spec.name.clone();
+                  self.set_toast(format!("{verb} {name}"));
+               }
+            }
+         },
+         (KeyCode::Char('P'), _) => {
+            self.screen = Screen::FleetProcs;
+            self.fleet_procs.table_state.select(Some(0));
+         },
+         (KeyCode::Char('!'), _) => {
+            if let Some(host_id) = self.selected_overview_host() {
+               self.pending_shell = Some(host_id);
             }
          },
          _ => {},
       }
+   }
+
+   fn select_detail_host(&mut self, host_id: HostId) {
+      self.detail.host_id = host_id;
+      self.detail.net_iface = None;
+      self.detail.inspected_pid = None;
+      self.detail.table_state.select(Some(0));
    }
 
    fn try_open_detail(&mut self, host_id: HostId) {
@@ -634,10 +742,8 @@ impl<'mgr> App<'mgr> {
          self.set_toast(format!("{name} is unreachable, press r to retry"));
          return;
       }
-      self.detail.host_id = host_id;
+      self.select_detail_host(host_id);
       self.screen = Screen::Detail;
-      self.detail.inspected_pid = None;
-      self.detail.table_state.select(Some(0));
    }
 
    fn handle_detail_key(&mut self, key: KeyEvent) {
@@ -661,95 +767,223 @@ impl<'mgr> App<'mgr> {
          (KeyCode::PageUp, _) => self.scroll_proc(-10),
          (KeyCode::Char('g'), _) => self.detail.table_state.select(Some(0)),
          (KeyCode::Char('G'), _) => {
-            let count = self.current_proc_rows().len();
-            self
-               .detail
-               .table_state
-               .select(Some(count.saturating_sub(1)));
+            let last = self.current_proc_rows().len().saturating_sub(1);
+            self.detail.table_state.select(Some(last));
          },
-         (KeyCode::Char('s'), _) => self.detail.proc_sort_key = self.detail.proc_sort_key.next(),
+         (KeyCode::Left | KeyCode::Char('h'), _) => {
+            self.detail.proc_sort_key = self.detail.proc_sort_key.prev();
+         },
+         (KeyCode::Right | KeyCode::Char('l' | 's'), _) => {
+            self.detail.proc_sort_key = self.detail.proc_sort_key.next();
+         },
          (KeyCode::Char('S'), _) => self.detail.proc_reversed = !self.detail.proc_reversed,
-         (KeyCode::Char('t'), _) => self.detail.proc_tree = !self.detail.proc_tree,
-         (KeyCode::Char('/'), _) => self.detail.filter.active = true,
+         (KeyCode::Char('c'), _) => self.toggle_proc_per_core(),
+         (KeyCode::Char('t' | 'e'), _) => self.detail.proc_tree = !self.detail.proc_tree,
+         (KeyCode::Char('/' | 'f'), _) => self.detail.filter.active = true,
          (KeyCode::Enter, _) => self.toggle_proc_inspector(),
          (KeyCode::Char('r'), _) => {
             let name = self.records[self.detail.host_id].spec.name.clone();
             self.manager.reconnect(self.detail.host_id);
             self.set_toast(format!("reconnecting {name}"));
          },
+         (KeyCode::Char('n'), _) => self.cycle_net_iface(1),
+         (KeyCode::Char('N'), _) => self.cycle_net_iface(-1),
+         (KeyCode::Char('!'), _) => self.pending_shell = Some(self.detail.host_id),
          _ => {},
       }
    }
 
-   fn move_selection(&mut self, delta: isize) {
-      let count = self.visible_hosts().len();
-      if count == 0 {
+   fn step_poll_interval(&mut self, delta: i64) {
+      let next_ms = if delta < 0 {
+         self
+            .poll_interval_ms
+            .saturating_sub(delta.unsigned_abs().saturating_mul(INTERVAL_STEP_MS))
+            .max(INTERVAL_MIN_MS)
+      } else {
+         self
+            .poll_interval_ms
+            .saturating_add(delta.cast_unsigned().saturating_mul(INTERVAL_STEP_MS))
+            .min(INTERVAL_MAX_MS)
+      };
+      if next_ms == self.poll_interval_ms {
          return;
       }
-      let next = step_index(self.overview.selected, delta, count);
-      self.overview.selected = next;
-      self.overview.table_state.select(Some(next));
+      self.poll_interval_ms = next_ms;
+      self.pending_interval_at = Some(Instant::now() + INTERVAL_DEBOUNCE);
+      self.set_toast(format!("interval: {next_ms}ms"));
+   }
+
+   fn cycle_net_iface(&mut self, delta: isize) {
+      let Some(snapshot) = self
+         .records
+         .get(self.detail.host_id)
+         .and_then(|rec| rec.metrics.snapshot())
+      else {
+         return;
+      };
+      let mut options: Vec<Option<String>> = vec![None];
+      options.extend(
+         snapshot
+            .net
+            .iter()
+            .filter(|dev| dev.name != "lo" && dev.name != "lo0")
+            .map(|dev| Some(dev.name.clone())),
+      );
+      if options.len() <= 1 {
+         return;
+      }
+      let current = options
+         .iter()
+         .position(|item| *item == self.detail.net_iface)
+         .unwrap_or(0);
+      self
+         .detail
+         .net_iface
+         .clone_from(&options[wrap_index(current, delta, options.len())]);
+   }
+
+   fn scroll_fleet_procs(&mut self, delta: isize) {
+      let count = self.current_fleet_procs().0.len();
+      scroll_table(&mut self.fleet_procs.table_state, delta, count);
+   }
+
+   fn toggle_proc_per_core(&mut self) {
+      self.flags.proc_cpu_scale = self.flags.proc_cpu_scale.toggled();
+      let mode = match self.flags.proc_cpu_scale {
+         ProcCpuScale::PerCore => "proc CPU: per-core",
+         ProcCpuScale::Normalized => "proc CPU: normalized (100%)",
+      };
+      self.set_toast(String::from(mode));
+   }
+
+   fn current_fleet_procs(&self) -> (Vec<FleetProcEntry>, usize, usize) {
+      collect_fleet_procs(
+         &self.records,
+         self.fleet_procs.sort_key,
+         self.fleet_procs.reversed,
+         self.flags.proc_cpu_scale,
+         &self.fleet_procs.filter.text,
+      )
+   }
+
+   fn jump_to_fleet_proc(&mut self, entry: FleetProcEntry) {
+      let Some(record) = self.records.get(entry.host_id).filter(|rec| rec.has_data()) else {
+         return;
+      };
+      let os_kind = record.metrics.info().map_or(OsKind::Linux, |info| info.os);
+      self.detail.host_id = entry.host_id;
+      self.detail.net_iface = None;
+      self.detail.filter.text.clear();
+      self.detail.filter.active = false;
+      self.detail.inspected_pid = Some(entry.pid);
+      self.screen = Screen::Detail;
+
+      let rows = self.current_proc_rows();
+      let row_pos = self.records[entry.host_id]
+         .metrics
+         .snapshot()
+         .and_then(|snap| {
+            rows.iter().position(|row| {
+               snap
+                  .procs
+                  .get(row.proc_index)
+                  .is_some_and(|proc| proc.pid == entry.pid)
+            })
+         })
+         .unwrap_or(0);
+      self.detail.table_state.select(Some(row_pos));
+      self
+         .manager
+         .request_proc_cwd(entry.host_id, entry.pid, os_kind);
+   }
+
+   fn run_interactive_shell(
+      &mut self,
+      terminal: &mut DefaultTerminal,
+      host_id: HostId,
+   ) -> Result<()> {
+      let Some(record) = self.records.get(host_id) else {
+         return Ok(());
+      };
+      let name = record.spec.name.clone();
+      let is_local = record.spec.is_local;
+      let transport = record.active_transport;
+      let target = record.spec.ssh_target().to_owned();
+      let ssh_args = record.spec.ssh_args.clone();
+
+      let _ = execute!(io::stdout(), DisableMouseCapture);
+      ratatui::restore();
+      let label = if is_local {
+         "local shell"
+      } else if transport == TransportKind::Qsh {
+         "qsh"
+      } else {
+         "ssh"
+      };
+      let _ = writeln!(io::stderr(), "[swarm] opening {label} on {name}...");
+      let status = spawn_interactive_shell(is_local, transport, &target, &ssh_args);
+
+      *terminal = ratatui::init();
+      let _ = execute!(io::stdout(), EnableMouseCapture);
+      terminal
+         .clear()
+         .map_err(|cause| term_err("clearing terminal after shell", cause))?;
+      self.needs_redraw = true;
+      match status {
+         Ok(_) => self.set_toast(format!("returned from {name}")),
+         Err(err) => self.set_toast(format!("shell on {name} failed: {err}")),
+      }
+      Ok(())
+   }
+
+   fn move_selection(&mut self, delta: isize) {
+      let count = self.visible_hosts().len();
+      scroll_table(&mut self.overview.table_state, delta, count);
    }
 
    fn scroll_proc(&mut self, delta: isize) {
       let count = self.current_proc_rows().len();
-      if count == 0 {
-         return;
-      }
-      let current = self.detail.table_state.selected().unwrap_or(0);
-      let next = step_index(current, delta, count);
-      self.detail.table_state.select(Some(next));
+      scroll_table(&mut self.detail.table_state, delta, count);
    }
 
    fn reachable_hosts(&self) -> Vec<HostId> {
       self
          .visible_hosts()
          .into_iter()
-         .filter(|host_id| self.records[*host_id].has_data())
+         .filter(|&host_id| self.records[host_id].has_data())
          .collect()
    }
 
    fn switch_detail_host(&mut self, delta: isize) {
       let reachable = self.reachable_hosts();
-      let count = reachable.len();
-      if count <= 1 {
+      if reachable.len() <= 1 {
          return;
       }
-      let current_pos = reachable
+      let current = reachable
          .iter()
-         .position(|host| *host == self.detail.host_id)
+         .position(|&host| host == self.detail.host_id)
          .unwrap_or(0);
-      let next_pos = if delta < 0 {
-         if current_pos == 0 {
-            count - 1
-         } else {
-            current_pos - 1
-         }
-      } else if current_pos + 1 >= count {
-         0
-      } else {
-         current_pos + 1
-      };
-      self.detail.host_id = reachable[next_pos];
-      self.detail.inspected_pid = None;
-      self.detail.table_state.select(Some(0));
+      self.select_detail_host(reachable[wrap_index(current, delta, reachable.len())]);
    }
 
    fn toggle_proc_inspector(&mut self) {
       let rows = self.current_proc_rows();
-      let Some(selected) = self.detail.table_state.selected() else {
-         return;
-      };
-      let Some(proc_row) = rows.get(selected) else {
+      let Some(proc_row) = self
+         .detail
+         .table_state
+         .selected()
+         .and_then(|idx| rows.get(idx))
+      else {
          return;
       };
       let Some(record) = self.records.get(self.detail.host_id) else {
          return;
       };
-      let Some(snapshot) = record.metrics.snapshot() else {
-         return;
-      };
-      let Some(raw_proc) = snapshot.procs.get(proc_row.proc_index) else {
+      let Some(raw_proc) = record
+         .metrics
+         .snapshot()
+         .and_then(|snap| snap.procs.get(proc_row.proc_index))
+      else {
          return;
       };
       if self.detail.inspected_pid == Some(raw_proc.pid) {
@@ -773,10 +1007,11 @@ impl<'mgr> App<'mgr> {
             if record.spec.hidden && !self.overview.show_hidden {
                return false;
             }
-            if filter.is_empty() {
-               return true;
+            if self.overview.hide_offline && matches!(record.state, ConnectionState::Offline(_)) {
+               return false;
             }
-            record.spec.name.to_lowercase().contains(&filter)
+            filter.is_empty()
+               || record.spec.name.to_lowercase().contains(&filter)
                || record
                   .spec
                   .label
@@ -785,29 +1020,28 @@ impl<'mgr> App<'mgr> {
          })
          .map(|(index, _)| index)
          .collect();
-      let sort_key = self.overview.sort_key;
-      let sort_order = self.overview.sort_order;
-      indices.sort_by(|left, right| {
-         let left_record = &self.records[*left];
-         let right_record = &self.records[*right];
-         let group_order = host_group_rank(left_record).cmp(&host_group_rank(right_record));
-         if group_order != Ordering::Equal {
-            return group_order;
-         }
-         let ordering = compare_hosts(left_record, right_record, sort_key);
-         match sort_order {
-            SortOrder::Ascending => ordering,
-            SortOrder::Descending => ordering.reverse(),
-         }
+      let (sort_key, sort_order) = (self.overview.sort_key, self.overview.sort_order);
+      indices.sort_by(|&left, &right| {
+         let (left_rec, right_rec) = (&self.records[left], &self.records[right]);
+         host_group_rank(left_rec)
+            .cmp(&host_group_rank(right_rec))
+            .then_with(|| {
+               let ord = compare_hosts(left_rec, right_rec, sort_key);
+               match sort_order {
+                  SortOrder::Ascending => ord,
+                  SortOrder::Descending => ord.reverse(),
+               }
+            })
       });
       indices
    }
 
    fn current_proc_rows(&self) -> Vec<ProcRow> {
-      let Some(record) = self.records.get(self.detail.host_id) else {
-         return Vec::new();
-      };
-      let Some(snapshot) = record.metrics.snapshot() else {
+      let Some(snapshot) = self
+         .records
+         .get(self.detail.host_id)
+         .and_then(|rec| rec.metrics.snapshot())
+      else {
          return Vec::new();
       };
       build_proc_rows(
@@ -823,41 +1057,58 @@ impl<'mgr> App<'mgr> {
       let area = frame.area();
       match self.screen {
          Screen::Overview => self.render_overview_screen(frame, area),
+         Screen::FleetProcs => self.render_fleet_procs_screen(frame, area),
          Screen::Detail => self.render_detail_screen(frame, area),
       }
       if self.flags.show_help {
-         render_help_overlay(frame, area);
+         render_help_overlay(frame, area, &self.theme);
       }
+   }
+
+   fn render_fleet_procs_screen(&mut self, frame: &mut Frame, area: Rect) {
+      let (entries, total_procs, online_hosts) = self.current_fleet_procs();
+      clamp_table_selection(&mut self.fleet_procs.table_state, entries.len());
+      let mut view = FleetProcView {
+         records: &self.records,
+         entries: &entries,
+         total_procs,
+         online_hosts,
+         sort_key: self.fleet_procs.sort_key,
+         reversed: self.fleet_procs.reversed,
+         cpu_scale: self.flags.proc_cpu_scale,
+         filter_text: &self.fleet_procs.filter.text,
+         filter_active: self.fleet_procs.filter.active,
+         paused: self.flags.paused,
+         poll_interval_ms: self.poll_interval_ms,
+         toast: self.toast.as_ref().map(|item| item.message.as_str()),
+         theme: &self.theme,
+         table_state: &mut self.fleet_procs.table_state,
+         hitboxes: &mut self.fleet_procs.hitboxes,
+      };
+      render_fleet_procs(frame, area, &mut view);
    }
 
    fn render_overview_screen(&mut self, frame: &mut Frame, area: Rect) {
       let visible = self.visible_hosts();
-      if self.overview.selected >= visible.len() && !visible.is_empty() {
-         self.overview.selected = visible.len() - 1;
-      }
-      self.overview.table_state.select(if visible.is_empty() {
-         None
-      } else {
-         Some(self.overview.selected)
-      });
+      clamp_table_selection(&mut self.overview.table_state, visible.len());
       let hidden_count = self
          .records
          .iter()
-         .filter(|record| record.spec.hidden && !self.overview.show_hidden)
+         .filter(|rec| rec.spec.hidden && !self.overview.show_hidden)
          .count();
-      let toast = self.toast.as_ref().map(|item| item.message.as_str());
       let mut view = OverviewView {
          records: &self.records,
          visible_indices: &visible,
-         selected: self.overview.selected,
          sort_key: self.overview.sort_key,
          sort_order: self.overview.sort_order,
          hidden_count,
+         hide_offline: self.overview.hide_offline,
          filter_active: self.overview.filter.active,
          filter_text: &self.overview.filter.text,
          paused: self.flags.paused,
          poll_interval_ms: self.poll_interval_ms,
-         toast,
+         toast: self.toast.as_ref().map(|item| item.message.as_str()),
+         theme: &self.theme,
          table_state: &mut self.overview.table_state,
          hitbox: &mut self.overview.hitbox,
       };
@@ -869,68 +1120,104 @@ impl<'mgr> App<'mgr> {
       let count = reachable.len();
       let current_pos = reachable
          .iter()
-         .position(|host| *host == self.detail.host_id);
-      let prev_host = if count > 1 {
-         current_pos.map(|pos| {
-            let prev = if pos == 0 { count - 1 } else { pos - 1 };
-            self.records[reachable[prev]].spec.name.clone()
+         .position(|&host| host == self.detail.host_id);
+      let neighbor = |delta: isize| -> Option<&str> {
+         (count > 1).then_some(current_pos?).map(|pos| {
+            self.records[reachable[wrap_index(pos, delta, count)]]
+               .spec
+               .name
+               .as_str()
          })
-      } else {
-         None
       };
-      let next_host = if count > 1 {
-         current_pos.map(|pos| {
-            let next = if pos + 1 >= count { 0 } else { pos + 1 };
-            self.records[reachable[next]].spec.name.clone()
-         })
-      } else {
-         None
-      };
-      let host_name = self.records[self.detail.host_id].spec.name.clone();
       let proc_rows = self.current_proc_rows();
-      let cwd_cache = self.records[self.detail.host_id].cwd_cache.clone();
-      let toast = self.toast.as_ref().map(|item| item.message.as_str());
       let mut view = DetailView {
-         record: &self.records[self.detail.host_id],
-         host_name: &host_name,
-         prev_host: prev_host.as_deref(),
-         next_host: next_host.as_deref(),
-         boxes: self.detail.boxes,
-         proc_sort_key: self.detail.proc_sort_key,
-         proc_reversed: self.detail.proc_reversed,
-         proc_tree_mode: self.detail.proc_tree,
-         proc_filter: &self.detail.filter.text,
+         record:             &self.records[self.detail.host_id],
+         prev_host:          neighbor(-1),
+         next_host:          neighbor(1),
+         boxes:              self.detail.boxes,
+         net_iface:          self.detail.net_iface.as_deref(),
+         proc_sort_key:      self.detail.proc_sort_key,
+         proc_reversed:      self.detail.proc_reversed,
+         proc_tree_mode:     self.detail.proc_tree,
+         proc_cpu_scale:     self.flags.proc_cpu_scale,
+         proc_filter:        &self.detail.filter.text,
          proc_filter_active: self.detail.filter.active,
-         proc_rows: &proc_rows,
-         proc_table_state: &mut self.detail.table_state,
-         inspected_pid: self.detail.inspected_pid,
-         cwd_cache: cwd_cache.as_ref(),
-         toast,
-         hitboxes: &mut self.detail.hitboxes,
+         proc_rows:          &proc_rows,
+         proc_table_state:   &mut self.detail.table_state,
+         inspected_pid:      self.detail.inspected_pid,
+         poll_interval_ms:   self.poll_interval_ms,
+         toast:              self.toast.as_ref().map(|item| item.message.as_str()),
+         theme:              &self.theme,
+         hitboxes:           &mut self.detail.hitboxes,
       };
       render_detail(frame, area, &mut view);
    }
 }
 
+const fn term_err(action: &'static str, cause: io::Error) -> Error {
+   Error::Terminal { action, cause }
+}
+
+fn clamp_table_selection(state: &mut TableState, count: usize) {
+   let next = (count > 0).then(|| state.selected().unwrap_or(0).min(count - 1));
+   state.select(next);
+}
+
+fn click_table_row(
+   state: &mut TableState,
+   last_click: &mut Option<ClickTrack>,
+   area: Rect,
+   offset: usize,
+   pos: Position,
+   count: usize,
+) -> Option<(usize, bool)> {
+   let row = table_row_at(area, offset, pos, count)?;
+   let was_selected = state.selected() == Some(row);
+   state.select(Some(row));
+   let activated = ClickTrack::register(last_click, row, was_selected);
+   Some((row, activated))
+}
+
+fn spawn_interactive_shell(
+   is_local: bool,
+   transport: TransportKind,
+   target: &str,
+   ssh_args: &[String],
+) -> io::Result<ExitStatus> {
+   if is_local {
+      let shell = env::var("SHELL").unwrap_or_else(|_| String::from("/bin/sh"));
+      return Command::new(shell).status();
+   }
+   if transport == TransportKind::Qsh {
+      match Command::new("qsh").args(ssh_args).arg(target).status() {
+         Ok(status) => return Ok(status),
+         Err(err) if err.kind() == io::ErrorKind::NotFound => {},
+         Err(err) => return Err(err),
+      }
+   }
+   Command::new("ssh").args(ssh_args).arg(target).status()
+}
+
 const fn host_group_rank(record: &HostRecord) -> u8 {
-   if record.is_reachable() {
+   if record.spec.is_local && record.is_reachable() {
       0
-   } else if matches!(record.state, ConnectionState::Connecting) {
+   } else if record.pinned && record.is_reachable() {
       1
-   } else {
+   } else if record.is_reachable() {
       2
+   } else if matches!(record.state, ConnectionState::Connecting) {
+      3
+   } else {
+      4
    }
 }
 
-fn render_help_overlay(frame: &mut Frame, area: Rect) {
-   let popup_area = centered_rect(60, 72, area);
-   frame.render_widget(Clear, popup_area);
-   let lines = help_lines();
-   let block = Block::bordered()
-      .border_type(BorderType::Rounded)
-      .border_style(theme::foreground(theme::IRIS))
-      .title(" help ");
-   frame.render_widget(Paragraph::new(lines).block(block), popup_area);
+fn scroll_table(state: &mut TableState, delta: isize, count: usize) {
+   if count == 0 {
+      return;
+   }
+   let next = step_index(state.selected().unwrap_or(0), delta, count);
+   state.select(Some(next));
 }
 
 const fn step_index(current: usize, delta: isize, len: usize) -> usize {
@@ -938,60 +1225,62 @@ const fn step_index(current: usize, delta: isize, len: usize) -> usize {
       current.saturating_sub(delta.unsigned_abs())
    } else {
       let next = current.saturating_add(delta.cast_unsigned());
-      let last = len - 1;
-      if next > last { last } else { next }
+      if next > len - 1 { len - 1 } else { next }
+   }
+}
+
+const fn wrap_index(current: usize, delta: isize, len: usize) -> usize {
+   if delta < 0 {
+      if current == 0 { len - 1 } else { current - 1 }
+   } else if current + 1 >= len {
+      0
+   } else {
+      current + 1
+   }
+}
+
+const fn mouse_scroll_delta(kind: MouseEventKind) -> Option<isize> {
+   match kind {
+      MouseEventKind::ScrollDown => Some(3),
+      MouseEventKind::ScrollUp => Some(-3),
+      MouseEventKind::Down(_)
+      | MouseEventKind::Up(_)
+      | MouseEventKind::Drag(_)
+      | MouseEventKind::Moved
+      | MouseEventKind::ScrollLeft
+      | MouseEventKind::ScrollRight => None,
    }
 }
 
 fn compare_hosts(left: &HostRecord, right: &HostRecord, sort_key: HostSortKey) -> Ordering {
-   match sort_key {
+   let order = match sort_key {
       HostSortKey::Name => left.spec.name.cmp(&right.spec.name),
       HostSortKey::Status => left.state.sort_rank().cmp(&right.state.sort_rank()),
-      HostSortKey::Cpu => cpu_value(right).cmp(&cpu_value(left)),
-      HostSortKey::Memory => mem_value(right).cmp(&mem_value(left)),
-      HostSortKey::Load => load_value(right).cmp(&load_value(left)),
-      HostSortKey::Net => net_value(right).cmp(&net_value(left)),
-      HostSortKey::Disk => disk_value(right).cmp(&disk_value(left)),
-      HostSortKey::Temp => temp_value(right).cmp(&temp_value(left)),
+      HostSortKey::Temp => host_temp(right).cmp(&host_temp(left)),
+      HostSortKey::Cpu
+      | HostSortKey::Memory
+      | HostSortKey::Load
+      | HostSortKey::Net
+      | HostSortKey::Disk => host_metric(right, sort_key).cmp(&host_metric(left, sort_key)),
+   };
+   order.then_with(|| left.spec.name.cmp(&right.spec.name))
+}
+
+fn host_metric(record: &HostRecord, sort_key: HostSortKey) -> u64 {
+   let Some(snap) = record.metrics.snapshot() else {
+      return 0;
+   };
+   match sort_key {
+      HostSortKey::Cpu => u64::from(snap.cpu_total.total_tenths),
+      HostSortKey::Memory => u64::from(snap.mem.used_tenths),
+      HostSortKey::Load => u64::from(snap.load.one_hundredths),
+      HostSortKey::Net => snap.net_total_rx_bps + snap.net_total_tx_bps,
+      HostSortKey::Disk => snap.disk_total_read_bps + snap.disk_total_write_bps,
+      HostSortKey::Name | HostSortKey::Status | HostSortKey::Temp => 0,
    }
-   .then_with(|| left.spec.name.cmp(&right.spec.name))
 }
 
-fn cpu_value(record: &HostRecord) -> u16 {
-   record
-      .metrics
-      .snapshot()
-      .map_or(0, |snap| snap.cpu_total.total_tenths)
-}
-
-fn mem_value(record: &HostRecord) -> u16 {
-   record
-      .metrics
-      .snapshot()
-      .map_or(0, |snap| snap.mem.used_tenths)
-}
-
-fn load_value(record: &HostRecord) -> u32 {
-   record
-      .metrics
-      .snapshot()
-      .map_or(0, |snap| snap.load.one_hundredths)
-}
-
-fn net_value(record: &HostRecord) -> u64 {
-   record
-      .metrics
-      .snapshot()
-      .map_or(0, |snap| snap.net_total_rx_bps + snap.net_total_tx_bps)
-}
-
-fn disk_value(record: &HostRecord) -> u64 {
-   record.metrics.snapshot().map_or(0, |snap| {
-      snap.disk_total_read_bps + snap.disk_total_write_bps
-   })
-}
-
-fn temp_value(record: &HostRecord) -> i32 {
+fn host_temp(record: &HostRecord) -> i32 {
    record
       .metrics
       .snapshot()
@@ -999,29 +1288,32 @@ fn temp_value(record: &HostRecord) -> i32 {
       .unwrap_or(i32::MIN)
 }
 
-fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
-   let pad_y = (100 - percent_y) >> 1_u8;
-   let pad_x = (100 - percent_x) >> 1_u8;
+fn render_help_overlay(frame: &mut Frame, area: Rect, palette: &Theme) {
+   let pad_y = (100 - 72_u16) >> 1_u8;
+   let pad_x = (100 - 60_u16) >> 1_u8;
    let vertical = Layout::vertical([
       Constraint::Percentage(pad_y),
-      Constraint::Percentage(percent_y),
+      Constraint::Percentage(72),
       Constraint::Percentage(pad_y),
    ])
    .split(area);
-   let horizontal = Layout::horizontal([
+   let popup = Layout::horizontal([
       Constraint::Percentage(pad_x),
-      Constraint::Percentage(percent_x),
+      Constraint::Percentage(60),
       Constraint::Percentage(pad_x),
    ])
-   .split(vertical[1]);
-   horizontal[1]
+   .split(vertical[1])[1];
+   frame.render_widget(Clear, popup);
+   let block = rounded_block(palette.accent).title(" help ");
+   frame.render_widget(Paragraph::new(help_lines(palette)).block(block), popup);
 }
 
-fn help_lines() -> Vec<Line<'static>> {
-   let entries = [
+fn help_lines(palette: &Theme) -> Vec<Line<'static>> {
+   [
       ("Global", ""),
       ("  q / Ctrl-c", "quit"),
       ("  Space", "pause / resume metric updates"),
+      ("  - / +", "adjust poll interval by 100ms (100ms..60s)"),
       ("  ?", "toggle this help overlay"),
       ("  R", "reconnect all hosts"),
       ("Overview", ""),
@@ -1031,9 +1323,12 @@ fn help_lines() -> Vec<Line<'static>> {
          "  Enter / click selected",
          "open detail view (online hosts only)",
       ),
-      ("  s / S", "cycle sort column / reverse sort"),
-      ("  /", "filter hosts by name or label"),
-      ("  h", "toggle hidden hosts"),
+      ("  P", "open fleet-wide process search"),
+      ("  p", "pin / unpin host under [local]"),
+      ("  !", "open interactive qsh/ssh shell on host"),
+      ("  Left/Right, s / S", "cycle sort column / reverse sort"),
+      ("  / or f", "filter hosts by name or label"),
+      ("  h / o", "toggle hidden / offline hosts"),
       ("  r", "retry selected host"),
       ("Detail", ""),
       ("  Esc / Backspace", "close inspector or return to overview"),
@@ -1045,29 +1340,31 @@ fn help_lines() -> Vec<Line<'static>> {
          "  1 2 3 4 / click pills",
          "toggle CPU / MEM / NET / PROC boxes",
       ),
+      (
+         "  n / N / click nic",
+         "cycle network interface (all / per-NIC)",
+      ),
+      ("  !", "open interactive qsh/ssh shell on host"),
       ("  j/k, scroll, g/G", "scroll process list"),
-      ("  s / S", "cycle process sort / reverse"),
-      ("  t", "toggle process tree mode"),
-      ("  /", "filter processes"),
+      ("  Left/Right, h/l, s / S", "cycle process sort / reverse"),
+      ("  t / e", "toggle process tree mode"),
+      ("  c", "toggle process CPU% (100% total / per-core)"),
+      ("  / or f", "filter processes"),
       ("  Enter / click selected", "inspect process (fetch CWD)"),
       ("  r", "reconnect current host"),
-   ];
-   entries
-      .into_iter()
-      .map(|(key, description)| {
-         if description.is_empty() {
-            Line::from(Span::styled(
-               key,
-               theme::foreground(theme::IRIS).add_modifier(Modifier::BOLD),
-            ))
-         } else {
-            Line::from(vec![
-               Span::styled(key, theme::foreground(theme::FOAM)),
-               Span::styled(format!("  {description}"), theme::foreground(theme::SUBTLE)),
-            ])
-         }
-      })
-      .collect()
+   ]
+   .into_iter()
+   .map(|(key, desc)| {
+      if desc.is_empty() {
+         Line::from(bold_span(key, palette.accent))
+      } else {
+         Line::from(vec![
+            fg_span(key, palette.border_net),
+            fg_span(format!("  {desc}"), palette.subtle),
+         ])
+      }
+   })
+   .collect()
 }
 
 pub fn run(

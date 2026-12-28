@@ -19,7 +19,6 @@ use ratatui::{
    },
    widgets::{
       Block,
-      BorderType,
       Cell,
       Paragraph,
       Row,
@@ -40,6 +39,12 @@ use crate::{
       app::HostRecord,
       format::{
          average_u16,
+         bold_span,
+         braille_spark_str,
+         cell_left,
+         cell_right,
+         dim_span,
+         fg_span,
          format_bytes,
          format_bytes_short,
          format_load,
@@ -48,15 +53,25 @@ use crate::{
          format_temp,
          format_tenths,
          format_uptime,
-         meter_bar_spans,
-         sparkline_str,
+         interval_pill_spans,
+         meter_bar_gradient,
+         render_filter_bar,
+         render_hint_or_toast,
+         rounded_block,
+         row_counter,
+         table_rows_rect,
       },
-      theme,
+      theme::{
+         self,
+         MeterPalette,
+         Theme,
+      },
    },
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SortOrder {
+   #[default]
    Ascending,
    Descending,
 }
@@ -75,20 +90,23 @@ impl SortOrder {
 pub struct OverviewHitbox {
    pub table_rows_area: Rect,
    pub scroll_offset:   usize,
+   pub interval_dec:    Rect,
+   pub interval_inc:    Rect,
 }
 
 pub struct OverviewView<'view> {
    pub records:          &'view [HostRecord],
    pub visible_indices:  &'view [usize],
-   pub selected:         usize,
    pub sort_key:         HostSortKey,
    pub sort_order:       SortOrder,
    pub hidden_count:     usize,
+   pub hide_offline:     bool,
    pub filter_active:    bool,
    pub filter_text:      &'view str,
    pub paused:           bool,
    pub poll_interval_ms: u64,
    pub toast:            Option<&'view str>,
+   pub theme:            &'view Theme,
    pub table_state:      &'view mut TableState,
    pub hitbox:           &'view mut OverviewHitbox,
 }
@@ -104,15 +122,23 @@ pub fn render_overview(frame: &mut Frame, area: Rect, view: &mut OverviewView<'_
 
    render_summary_bar(frame, chunks[0], view);
    render_host_table(frame, chunks[1], view);
-   render_hint_bar(frame, chunks[2], view);
+   let hint = if view.filter_active {
+      " type to filter  Enter apply  Esc cancel "
+   } else {
+      " j/k move  Enter detail  P procs  p pin  ! shell  \u{2190}/\u{2192} sort  S rev  / filter  \
+       o offline  +/- ms  r retry  ? help  q quit "
+   };
+   render_hint_or_toast(frame, chunks[2], view.toast, hint, view.theme);
    if view.filter_active {
-      render_filter_bar(frame, chunks[3], view);
+      render_filter_bar(frame, chunks[3], view.filter_text, view.theme);
    }
 }
 
+#[derive(Default)]
 struct FleetSummary {
    online:      usize,
    stale:       usize,
+   connecting:  usize,
    offline:     usize,
    fleet_cpu:   u16,
    mem_used:    u64,
@@ -124,152 +150,213 @@ struct FleetSummary {
 }
 
 fn compute_fleet_summary(records: &[HostRecord]) -> FleetSummary {
-   let mut online = 0_usize;
-   let mut stale = 0_usize;
-   let mut offline = 0_usize;
-   let mut cpu_samples = Vec::new();
-   let mut mem_used = 0_u64;
-   let mut mem_total = 0_u64;
-   let mut net_rx = 0_u64;
-   let mut net_tx = 0_u64;
-   let mut active_gpus = 0_usize;
-   let mut qsh_count = 0_usize;
+   let mut summary = FleetSummary::default();
+   let mut cpu_samples = Vec::with_capacity(records.len());
 
    for record in records {
-      if !record.spec.is_local && record.spec.transport == TransportKind::Qsh {
-         qsh_count += 1;
+      if !record.spec.is_local && record.active_transport == TransportKind::Qsh {
+         summary.qsh_count += 1;
       }
       match record.state {
-         ConnectionState::Online => online += 1,
-         ConnectionState::Stale => stale += 1,
-         ConnectionState::Offline(_) | ConnectionState::Reconnecting(_) => offline += 1,
-         ConnectionState::Connecting => {},
+         ConnectionState::Online => summary.online += 1,
+         ConnectionState::Stale => summary.stale += 1,
+         ConnectionState::Connecting => summary.connecting += 1,
+         ConnectionState::Offline(_) | ConnectionState::Reconnecting(_) => summary.offline += 1,
       }
       if let Some(snapshot) = record.metrics.snapshot() {
          cpu_samples.push(snapshot.cpu_total.total_tenths);
-         mem_used = mem_used.saturating_add(snapshot.mem.used_bytes);
-         mem_total = mem_total.saturating_add(snapshot.mem.total_bytes);
-         net_rx = net_rx.saturating_add(snapshot.net_total_rx_bps);
-         net_tx = net_tx.saturating_add(snapshot.net_total_tx_bps);
-         active_gpus += snapshot
+         summary.mem_used = summary.mem_used.saturating_add(snapshot.mem.used_bytes);
+         summary.mem_total = summary.mem_total.saturating_add(snapshot.mem.total_bytes);
+         summary.net_rx = summary.net_rx.saturating_add(snapshot.net_total_rx_bps);
+         summary.net_tx = summary.net_tx.saturating_add(snapshot.net_total_tx_bps);
+         summary.active_gpus += snapshot
             .gpus
             .iter()
             .filter(|gpu| gpu.power_state == GpuPowerState::Active)
             .count();
       }
    }
-
-   FleetSummary {
-      online,
-      stale,
-      offline,
-      fleet_cpu: average_u16(&cpu_samples),
-      mem_used,
-      mem_total,
-      net_rx,
-      net_tx,
-      active_gpus,
-      qsh_count,
-   }
+   summary.fleet_cpu = average_u16(&cpu_samples);
+   summary
 }
 
-fn render_summary_bar(frame: &mut Frame, area: Rect, view: &OverviewView<'_>) {
+fn render_summary_bar(frame: &mut Frame, area: Rect, view: &mut OverviewView<'_>) {
+   let palette = view.theme;
    let summary = compute_fleet_summary(view.records);
-   let total = view.records.len();
-   let mut left_spans = vec![
-      Span::styled(" swarm ", theme::bold(theme::IRIS)),
-      Span::styled(" \u{2502} ", theme::foreground(theme::HIGHLIGHT_MED)),
-      Span::styled(
-         format!("\u{25cf} {} up", summary.online),
-         theme::foreground(theme::FOAM),
-      ),
+   let down_color = if summary.offline > 0 {
+      palette.status_err
+   } else {
+      palette.muted
+   };
+   let mut left = vec![
+      bold_span(" swarm ", palette.accent),
+      fg_span("\u{2502} ", palette.divider),
+      fg_span(format!("\u{25cf} {} up", summary.online), palette.status_ok),
    ];
    if summary.stale > 0 {
-      left_spans.push(Span::styled(
+      left.push(fg_span(
          format!("  \u{25d0} {} stale", summary.stale),
-         theme::foreground(theme::GOLD),
+         palette.status_warn,
       ));
    }
-   left_spans.push(Span::styled(
-      format!("  \u{2715} {} down", summary.offline),
-      theme::foreground(if summary.offline > 0 {
-         theme::LOVE
-      } else {
-         theme::MUTED
-      }),
-   ));
-   left_spans.push(Span::styled(
-      format!("  ({total})"),
-      theme::foreground(theme::MUTED),
-   ));
-   left_spans.push(Span::styled(
-      " \u{2502} ",
-      theme::foreground(theme::HIGHLIGHT_MED),
-   ));
-   left_spans.push(Span::styled("CPU ", theme::foreground(theme::MUTED)));
-   left_spans.push(Span::styled(
-      format_tenths(summary.fleet_cpu),
-      theme::bold(theme::pct_color(summary.fleet_cpu)),
-   ));
-   left_spans.push(Span::styled("  RAM ", theme::foreground(theme::MUTED)));
-   left_spans.push(Span::styled(
-      format!(
-         "{}/{}",
-         format_bytes(summary.mem_used),
-         format_bytes(summary.mem_total)
+   if summary.connecting > 0 {
+      left.push(fg_span(
+         format!("  \u{25cb} {} conn", summary.connecting),
+         palette.subtle,
+      ));
+   }
+   left.extend([
+      fg_span(format!("  \u{2715} {} down", summary.offline), down_color),
+      fg_span(format!("  ({})", view.records.len()), palette.muted),
+      fg_span(" \u{2502} ", palette.divider),
+      fg_span("CPU ", palette.muted),
+      bold_span(
+         format_tenths(summary.fleet_cpu),
+         palette.pct_color(summary.fleet_cpu),
       ),
-      theme::foreground(theme::TEXT),
-   ));
-   left_spans.push(Span::styled(
-      format!("  \u{2193}{}", format_rate(summary.net_rx)),
-      theme::foreground(theme::FOAM),
-   ));
-   left_spans.push(Span::styled(
-      format!(" \u{2191}{}", format_rate(summary.net_tx)),
-      theme::foreground(theme::ROSE),
-   ));
+      fg_span("  RAM ", palette.muted),
+      fg_span(
+         format!(
+            "{}/{}",
+            format_bytes(summary.mem_used),
+            format_bytes(summary.mem_total)
+         ),
+         palette.fg,
+      ),
+      fg_span(
+         format!("  \u{2193}{}", format_rate(summary.net_rx)),
+         palette.net_rx.mid,
+      ),
+      fg_span(
+         format!(" \u{2191}{}", format_rate(summary.net_tx)),
+         palette.net_tx.mid,
+      ),
+   ]);
    if summary.active_gpus > 0 {
-      left_spans.push(Span::styled(
+      left.push(fg_span(
          format!("  GPU {}", summary.active_gpus),
-         theme::foreground(theme::IRIS),
+         palette.accent,
       ));
    }
 
-   let mut right_spans = Vec::new();
+   let (right_spans, dec_rect, inc_rect) = summary_right_spans(&summary, area, view);
+   view.hitbox.interval_dec = dec_rect;
+   view.hitbox.interval_inc = inc_rect;
+   let block = rounded_block(palette.border_fleet)
+      .title(Line::from(bold_span(" fleet ", palette.border_fleet)))
+      .title_top(Line::from(right_spans).alignment(Alignment::Right));
+   frame.render_widget(Paragraph::new(Line::from(left)).block(block), area);
+}
+
+fn summary_right_spans(
+   summary: &FleetSummary,
+   area: Rect,
+   view: &OverviewView<'_>,
+) -> (Vec<Span<'static>>, Rect, Rect) {
+   let palette = view.theme;
+   let mut spans = Vec::new();
    if summary.qsh_count > 0 {
       let badge = if cfg!(feature = "quicsh") {
          "[quicsh] "
       } else {
          "[qsh] "
       };
-      right_spans.push(Span::styled(badge, theme::foreground(theme::IRIS)));
+      spans.push(fg_span(badge, palette.accent));
+   }
+   if view.hide_offline {
+      spans.push(fg_span("[online only] ", palette.status_warn));
    }
    if view.paused {
-      right_spans.push(Span::styled("[PAUSED] ", theme::bold(theme::LOVE)));
+      spans.push(bold_span("[PAUSED] ", palette.status_err));
    }
    if view.filter_active || !view.filter_text.is_empty() {
-      right_spans.push(Span::styled(
+      spans.push(fg_span(
          format!("[/{}] ", view.filter_text),
-         theme::foreground(theme::GOLD),
+         palette.status_warn,
       ));
    }
-   right_spans.push(Span::styled(
-      format!("{}ms ", view.poll_interval_ms),
-      theme::foreground(theme::MUTED),
-   ));
+   let ms_len = u16::try_from(format!(" {}ms ", view.poll_interval_ms).len()).unwrap_or(0);
+   let start_x = area.x.saturating_add(area.width).saturating_sub(8 + ms_len);
+   let (pill_spans, dec, inc) =
+      interval_pill_spans(view.poll_interval_ms, start_x, area.y, " ", palette);
+   spans.extend(pill_spans);
+   (spans, dec, inc)
+}
 
-   let block = Block::bordered()
-      .border_type(BorderType::Rounded)
-      .border_style(theme::foreground(theme::HIGHLIGHT_MED))
-      .title(Line::from(Span::styled(
-         " fleet ",
-         theme::foreground(theme::SUBTLE),
-      )))
-      .title_top(Line::from(right_spans).alignment(Alignment::Right));
-   frame.render_widget(Paragraph::new(Line::from(left_spans)).block(block), area);
+fn build_host_table_block(
+   up_count: usize,
+   conn_count: usize,
+   down_count: usize,
+   row_count: usize,
+   view: &OverviewView<'_>,
+) -> Block<'static> {
+   let palette = view.theme;
+   let mut parts = vec![format!("{up_count} up")];
+   if conn_count > 0 {
+      parts.push(format!("{conn_count} conn"));
+   }
+   if down_count > 0 {
+      parts.push(format!("{down_count} down"));
+   }
+   if view.hidden_count > 0 {
+      parts.push(format!("+{} hidden", view.hidden_count));
+   }
+   let sort_arrow = match view.sort_order {
+      SortOrder::Descending => "\u{25bc}",
+      SortOrder::Ascending => "\u{25b2}",
+   };
+   rounded_block(palette.border_mem)
+      .title(Line::from(vec![
+         bold_span(" hosts ", palette.border_mem),
+         fg_span(format!("({}) ", parts.join(", ")), palette.subtle),
+      ]))
+      .title_top(
+         Line::from(vec![
+            fg_span(" sort:", palette.muted),
+            bold_span(
+               format!("{} {sort_arrow} ", view.sort_key.label()),
+               palette.border_mem,
+            ),
+         ])
+         .alignment(Alignment::Right),
+      )
+      .title_bottom(
+         Line::from(fg_span(
+            row_counter(view.table_state.selected().unwrap_or(0), row_count),
+            palette.subtle,
+         ))
+         .alignment(Alignment::Right),
+      )
+}
+
+struct OverviewColumnWidths {
+   host_name: usize,
+   mem_used:  usize,
+   mem_total: usize,
+}
+
+fn compute_overview_layout(view: &OverviewView<'_>) -> OverviewColumnWidths {
+   let (mut host_name, mut mem_used, mut mem_total) = (0_usize, 4_usize, 4_usize);
+   for &host_index in view.visible_indices {
+      let Some(record) = view.records.get(host_index) else {
+         continue;
+      };
+      host_name = host_name.max(record.spec.name.chars().count());
+      if let Some(snapshot) = record.metrics.snapshot() {
+         mem_used = mem_used.max(format_bytes_short(snapshot.mem.used_bytes).len());
+         mem_total = mem_total.max(format_bytes_short(snapshot.mem.total_bytes).len());
+      }
+   }
+   OverviewColumnWidths {
+      host_name: host_name.min(20),
+      mem_used,
+      mem_total,
+   }
 }
 
 fn render_host_table(frame: &mut Frame, area: Rect, view: &mut OverviewView<'_>) {
+   let palette = view.theme;
+   let layout = compute_overview_layout(view);
    let header = Row::new([
       Cell::from(" "),
       Cell::from("HOST"),
@@ -282,63 +369,36 @@ fn render_host_table(frame: &mut Frame, area: Rect, view: &mut OverviewView<'_>)
       Cell::from("TEMP / GPU"),
       Cell::from("UPTIME / STATUS"),
    ])
-   .style(theme::foreground(theme::MUTED).add_modifier(Modifier::BOLD));
+   .style(theme::foreground(palette.subtle).add_modifier(Modifier::BOLD));
 
+   let selected = view.table_state.selected().unwrap_or(0);
    let mut rows = Vec::with_capacity(view.visible_indices.len());
-   let mut up_count = 0_usize;
-   let mut down_count = 0_usize;
-   for (row_index, host_index) in view.visible_indices.iter().enumerate() {
-      let Some(record) = view.records.get(*host_index) else {
+   let (mut up_count, mut conn_count, mut down_count) = (0_usize, 0_usize, 0_usize);
+   for (row_index, &host_index) in view.visible_indices.iter().enumerate() {
+      let Some(record) = view.records.get(host_index) else {
          continue;
       };
       if record.is_reachable() {
          up_count += 1;
+      } else if matches!(record.state, ConnectionState::Connecting) {
+         conn_count += 1;
       } else {
          down_count += 1;
       }
-      let is_selected = row_index == view.selected;
-      rows.push(build_host_row(record, is_selected));
+      rows.push(build_host_row(
+         record,
+         row_index == selected,
+         palette,
+         &layout,
+      ));
    }
 
-   let title_left = if view.hidden_count > 0 {
-      format!(
-         " hosts ({up_count} up, {down_count} down, +{} hidden) ",
-         view.hidden_count
-      )
-   } else {
-      format!(" hosts ({up_count} up, {down_count} down) ")
-   };
-   let sort_arrow = match view.sort_order {
-      SortOrder::Descending => "\u{25bc}",
-      SortOrder::Ascending => "\u{25b2}",
-   };
-   let title_right = format!(" sort:{} {sort_arrow} ", view.sort_key.label());
-
-   let block = Block::bordered()
-      .border_type(BorderType::Rounded)
-      .border_style(theme::foreground(theme::PINE))
-      .title(Line::from(Span::styled(
-         title_left,
-         theme::foreground(theme::FOAM),
-      )))
-      .title_top(
-         Line::from(Span::styled(title_right, theme::foreground(theme::SUBTLE)))
-            .alignment(Alignment::Right),
-      );
-
-   let inner = block.inner(area);
-   view.hitbox.table_rows_area = Rect {
-      x:      inner.x,
-      y:      inner.y.saturating_add(1),
-      width:  inner.width,
-      height: inner.height.saturating_sub(1),
-   };
-
+   let block = build_host_table_block(up_count, conn_count, down_count, rows.len(), view);
+   view.hitbox.table_rows_area = table_rows_rect(block.inner(area));
    if rows.is_empty() {
-      let message = "no hosts match the current filter";
       frame.render_widget(
-         Paragraph::new(message)
-            .style(theme::foreground(theme::MUTED))
+         Paragraph::new("no hosts match the current filter")
+            .style(theme::foreground(palette.muted))
             .block(block),
          area,
       );
@@ -346,122 +406,130 @@ fn render_host_table(frame: &mut Frame, area: Rect, view: &mut OverviewView<'_>)
       return;
    }
 
+   let mem_col_width = u16::try_from(20 + layout.mem_used + layout.mem_total)
+      .unwrap_or(32)
+      .max(29);
    let table = Table::new(rows, [
       Constraint::Length(2),
       Constraint::Min(15),
       Constraint::Length(8),
       Constraint::Length(16),
       Constraint::Length(6),
-      Constraint::Length(28),
-      Constraint::Length(21),
-      Constraint::Length(20),
+      Constraint::Length(mem_col_width),
+      Constraint::Length(22),
+      Constraint::Length(22),
       Constraint::Length(16),
       Constraint::Min(18),
    ])
    .header(header)
    .block(block)
-   .row_highlight_style(theme::selected_row())
-   .column_spacing(1);
+   .row_highlight_style(palette.selected_host_row())
+   .column_spacing(2);
    frame.render_stateful_widget(table, area, view.table_state);
    view.hitbox.scroll_offset = view.table_state.offset();
 }
 
-fn build_host_row(record: &HostRecord, is_selected: bool) -> Row<'static> {
-   let (dot, dot_style) = theme::status_style(&record.state);
+fn build_host_row(
+   record: &HostRecord,
+   is_selected: bool,
+   palette: &Theme,
+   layout: &OverviewColumnWidths,
+) -> Row<'static> {
+   let (dot, dot_style) = palette.status_style(&record.state);
    let reachable = record.is_reachable();
    let base_style = if is_selected {
-      theme::selected_row()
+      palette.selected_host_row()
    } else if reachable {
-      theme::foreground(theme::TEXT)
+      theme::foreground(palette.fg)
    } else {
-      theme::dimmed(theme::MUTED)
+      theme::dimmed(palette.muted)
    };
-
-   let host_spans = build_host_name_spans(record, reachable, is_selected);
    let arch = record
       .metrics
       .info()
       .map(|info| info.arch.clone())
       .or_else(|| record.spec.arch_hint.clone())
       .unwrap_or_else(|| String::from("-"));
+   let arch_style = if reachable {
+      theme::foreground(palette.subtle)
+   } else {
+      theme::dimmed(palette.muted)
+   };
 
-   let cpu_cell = build_cpu_cell(record, base_style);
-   let cols = build_host_metrics_cells(record, reachable);
-
-   let cells = [
-      Cell::from(Span::styled(dot.to_string(), dot_style)),
-      Cell::from(Line::from(host_spans)),
-      Cell::from(Span::styled(
-         arch,
-         if reachable {
-            theme::foreground(theme::SUBTLE)
-         } else {
-            theme::dimmed(theme::MUTED)
-         },
-      )),
-      cpu_cell,
-      cols.load,
-      cols.mem,
-      cols.net,
-      cols.disk,
-      cols.temp_gpu,
-      cols.status,
-   ];
-   Row::new(cells).style(base_style)
+   let [load, mem, net, disk, temp_gpu, status] =
+      build_host_metrics_cells(record, reachable, palette, layout);
+   Row::new([
+      cell_left(dot.to_string(), dot_style),
+      Cell::from(Line::from(build_host_name_spans(
+         record,
+         reachable,
+         is_selected,
+         palette,
+         layout.host_name,
+      ))),
+      cell_left(arch, arch_style),
+      build_cpu_cell(record, base_style, palette),
+      load,
+      mem,
+      net,
+      disk,
+      temp_gpu,
+      status,
+   ])
+   .style(base_style)
 }
 
 fn build_host_name_spans(
    record: &HostRecord,
    reachable: bool,
    is_selected: bool,
+   palette: &Theme,
+   name_width: usize,
 ) -> Vec<Span<'static>> {
    let name_style = if is_selected {
-      theme::bold(theme::IRIS)
+      theme::bold(palette.accent)
    } else if reachable {
-      theme::foreground(theme::TEXT)
+      theme::foreground(palette.fg)
    } else {
-      theme::dimmed(theme::MUTED)
+      theme::dimmed(palette.muted)
    };
-   let mut spans = vec![Span::styled(record.spec.name.clone(), name_style)];
    let badge = if record.spec.is_local {
-      Some((" [local]", theme::IRIS))
-   } else if record.spec.transport == TransportKind::Qsh {
-      Some((" [qsh]", theme::PINE))
+      Some(("[local]", palette.accent))
+   } else if record.pinned {
+      Some(("[pin]", palette.status_warn))
+   } else if record.active_transport == TransportKind::Qsh {
+      Some(("[qsh]", palette.border_net))
    } else {
       None
    };
+   let name_text = if badge.is_some() || record.spec.label.is_some() {
+      let pad = name_width.saturating_sub(record.spec.name.chars().count());
+      format!("{}{}", record.spec.name, " ".repeat(pad))
+   } else {
+      record.spec.name.clone()
+   };
+   let mut spans = vec![Span::styled(name_text, name_style)];
    if let Some((text, color)) = badge {
-      spans.push(Span::styled(text, theme::foreground(color)));
+      spans.push(fg_span(format!(" {text}"), color));
    }
    if let Some(label) = record.spec.label.as_ref() {
-      spans.push(Span::styled(
-         format!(" [{label}]"),
-         theme::foreground(theme::GOLD),
-      ));
+      spans.push(fg_span(format!(" [{label}]"), palette.status_warn));
    }
    spans
 }
 
-fn build_cpu_cell(record: &HostRecord, base_style: Style) -> Cell<'static> {
+fn build_cpu_cell(record: &HostRecord, base_style: Style, palette: &Theme) -> Cell<'static> {
    record.metrics.snapshot().map_or_else(
-      || {
-         Cell::from(
-            Line::from(Span::styled("--", theme::dimmed(theme::MUTED))).alignment(Alignment::Right),
-         )
-      },
+      || cell_right("--", theme::dimmed(palette.muted)),
       |snapshot| {
          let tenths = snapshot.cpu_total.total_tenths;
-         let history: Vec<u16> = record.metrics.history().cpu_tenths.iter().collect();
-         let spark = sparkline_str(&history, 1000, 8);
-         let color = theme::pct_color(tenths);
+         let history = record.metrics.history().cpu_tenths.to_vec();
+         let color = palette.pct_color(tenths);
          Cell::from(
             Line::from(vec![
-               Span::styled(
-                  format!("{:>6}", format_tenths(tenths)),
-                  theme::foreground(color),
-               ),
+               fg_span(format!("{:>6}", format_tenths(tenths)), color),
                Span::styled(" ", base_style),
-               Span::styled(spark, theme::foreground(color)),
+               fg_span(braille_spark_str(&history, 1000, 8), color),
             ])
             .alignment(Alignment::Right),
          )
@@ -469,191 +537,146 @@ fn build_cpu_cell(record: &HostRecord, base_style: Style) -> Cell<'static> {
    )
 }
 
-struct MetricCells {
-   load:     Cell<'static>,
-   mem:      Cell<'static>,
-   net:      Cell<'static>,
-   disk:     Cell<'static>,
-   temp_gpu: Cell<'static>,
-   status:   Cell<'static>,
+fn build_host_metrics_cells(
+   record: &HostRecord,
+   reachable: bool,
+   palette: &Theme,
+   layout: &OverviewColumnWidths,
+) -> [Cell<'static>; 6] {
+   let Some(snapshot) = record.metrics.snapshot() else {
+      let dash = cell_left("--", theme::dimmed(palette.muted));
+      let (status_text, status_color) = offline_status_text(record, palette);
+      return [
+         cell_right("--", theme::dimmed(palette.muted)),
+         dash.clone(),
+         dash.clone(),
+         dash.clone(),
+         dash,
+         cell_left(status_text, theme::foreground(status_color)),
+      ];
+   };
+
+   let load = cell_right(
+      format_load(snapshot.load.one_hundredths),
+      theme::foreground(palette.subtle),
+   );
+   let (used_w, total_w) = (layout.mem_used, layout.mem_total);
+   let mut mem_spans = meter_bar_gradient(snapshot.mem.used_tenths, 8, MeterPalette::Cpu, palette);
+   mem_spans.push(fg_span(
+      format!(
+         "  {:>used_w$} / {:>total_w$}",
+         format_bytes_short(snapshot.mem.used_bytes),
+         format_bytes_short(snapshot.mem.total_bytes),
+      ),
+      palette.fg,
+   ));
+   mem_spans.push(fg_span(
+      format!(" {:>6}", format_tenths(snapshot.mem.used_tenths)),
+      palette.pct_color(snapshot.mem.used_tenths),
+   ));
+
+   let net = Cell::from(Line::from(vec![
+      fg_span(
+         format!("\u{2193} {:>8}", format_rate(snapshot.net_total_rx_bps)),
+         palette.net_rx.mid,
+      ),
+      fg_span(
+         format!("  \u{2191} {:>8}", format_rate(snapshot.net_total_tx_bps)),
+         palette.net_tx.mid,
+      ),
+   ]));
+   let disk = Cell::from(Line::from(vec![
+      fg_span(
+         format!("R {:>8}", format_rate(snapshot.disk_total_read_bps)),
+         palette.net_rx.mid,
+      ),
+      fg_span(
+         format!("  W {:>8}", format_rate(snapshot.disk_total_write_bps)),
+         palette.status_warn,
+      ),
+   ]));
+
+   let uptime = snapshot
+      .load
+      .uptime_secs
+      .map_or_else(|| String::from("--"), format_uptime);
+   let status_color = if reachable {
+      palette.subtle
+   } else {
+      palette.status_warn
+   };
+   let status = match record.rtt_micros {
+      Some(micros) if reachable => {
+         Cell::from(Line::from(vec![
+            fg_span(format!("{uptime:>7}"), status_color),
+            fg_span(format!("  {:>6}", format_rtt(micros)), palette.net_rx.mid),
+         ]))
+      },
+      Some(_) | None => cell_left(format!("{uptime:>7}"), theme::foreground(status_color)),
+   };
+
+   [
+      load,
+      Cell::from(Line::from(mem_spans)),
+      net,
+      disk,
+      build_temp_gpu_cell(snapshot, palette),
+      status,
+   ]
 }
 
-fn build_host_metrics_cells(record: &HostRecord, reachable: bool) -> MetricCells {
-   record.metrics.snapshot().map_or_else(
-      || {
-         let dash = Cell::from(Span::styled("--", theme::dimmed(theme::MUTED)));
-         let dash_right = Cell::from(
-            Line::from(Span::styled("--", theme::dimmed(theme::MUTED))).alignment(Alignment::Right),
-         );
-         let (status_text, status_color) = offline_status_text(record);
-         MetricCells {
-            load:     dash_right,
-            mem:      dash.clone(),
-            net:      dash.clone(),
-            disk:     dash.clone(),
-            temp_gpu: dash,
-            status:   Cell::from(Span::styled(status_text, theme::foreground(status_color))),
-         }
-      },
-      |snapshot| {
-         let load = Cell::from(
-            Line::from(Span::styled(
-               format_load(snapshot.load.one_hundredths),
-               theme::foreground(theme::SUBTLE),
-            ))
-            .alignment(Alignment::Right),
-         );
-
-         let (mem_filled, mem_empty) = meter_bar_spans(snapshot.mem.used_tenths, 6);
-         let mem_text = format!(
-            " {}/{} {:>5}",
-            format_bytes_short(snapshot.mem.used_bytes),
-            format_bytes_short(snapshot.mem.total_bytes),
-            format_tenths(snapshot.mem.used_tenths),
-         );
-         let mem = Cell::from(Line::from(vec![
-            mem_filled,
-            mem_empty,
-            Span::styled(mem_text, theme::foreground(theme::TEXT)),
-         ]));
-
-         let net = Cell::from(Line::from(vec![
-            Span::styled(
-               format!("\u{2193}{:<8}", format_rate(snapshot.net_total_rx_bps)),
-               theme::foreground(theme::FOAM),
-            ),
-            Span::styled(
-               format!(" \u{2191}{}", format_rate(snapshot.net_total_tx_bps)),
-               theme::foreground(theme::ROSE),
-            ),
-         ]));
-
-         let disk = Cell::from(Line::from(vec![
-            Span::styled(
-               format!("R{:<8}", format_rate(snapshot.disk_total_read_bps)),
-               theme::foreground(theme::FOAM),
-            ),
-            Span::styled(
-               format!(" W{}", format_rate(snapshot.disk_total_write_bps)),
-               theme::foreground(theme::GOLD),
-            ),
-         ]));
-
-         let temp_gpu = build_temp_gpu_cell(snapshot);
-
-         let uptime = snapshot
-            .load
-            .uptime_secs
-            .map_or_else(|| String::from("--"), format_uptime);
-         let status_style = if reachable {
-            theme::foreground(theme::SUBTLE)
-         } else {
-            theme::foreground(theme::GOLD)
-         };
-         let status = match record.rtt_micros {
-            Some(micros) if reachable => {
-               Cell::from(Line::from(vec![
-                  Span::styled(uptime, status_style),
-                  Span::styled(
-                     format!("  {}", format_rtt(micros)),
-                     theme::foreground(theme::FOAM),
-                  ),
-               ]))
-            },
-            Some(_) | None => Cell::from(Span::styled(uptime, status_style)),
-         };
-
-         MetricCells {
-            load,
-            mem,
-            net,
-            disk,
-            temp_gpu,
-            status,
-         }
-      },
-   )
-}
-
-fn build_temp_gpu_cell(snapshot: &HostSnapshot) -> Cell<'static> {
-   let mut spans = Vec::new();
-   if let Some(temp) = snapshot.cpu_temp_milli {
-      spans.push(Span::styled(
-         format_temp(temp),
-         theme::foreground(theme::temp_color(temp)),
-      ));
+fn build_temp_gpu_cell(snapshot: &HostSnapshot, palette: &Theme) -> Cell<'static> {
+   if snapshot.cpu_temp_milli.is_none() && snapshot.gpus.is_empty() {
+      return cell_left("    --", theme::foreground(palette.muted));
    }
+   let mut spans = vec![snapshot.cpu_temp_milli.map_or_else(
+      || fg_span("    --", palette.muted),
+      |temp| {
+         fg_span(
+            format!("{:>6}", format_temp(temp)),
+            palette.temp_color(temp),
+         )
+      },
+   )];
    if let Some(gpu) = snapshot.gpus.first() {
-      if !spans.is_empty() {
-         spans.push(Span::styled(" | ", theme::foreground(theme::HIGHLIGHT_MED)));
-      }
+      spans.push(fg_span(" \u{2502} ", palette.divider));
       match gpu.power_state {
-         GpuPowerState::Suspended => {
-            spans.push(Span::styled("zzz", theme::dimmed(theme::MUTED)));
-         },
+         GpuPowerState::Suspended => spans.push(dim_span("  zzz", palette.muted)),
          GpuPowerState::Active => {
             let busy = gpu.busy_tenths.unwrap_or(0);
-            spans.push(Span::styled(
-               format_tenths(busy),
-               theme::foreground(theme::pct_color(busy)),
+            spans.push(fg_span(
+               format!("{:>5}", format_tenths(busy)),
+               palette.pct_color(busy),
             ));
          },
       }
    }
-   if spans.is_empty() {
-      spans.push(Span::styled("--", theme::foreground(theme::MUTED)));
-   }
    Cell::from(Line::from(spans))
 }
 
-fn offline_status_text(record: &HostRecord) -> (String, Color) {
+fn offline_status_text(record: &HostRecord, palette: &Theme) -> (String, Color) {
    match record.state {
       ConnectionState::Offline(ref reason) => {
-         let clean = theme::clean_error(reason);
-         (format!("offline: {clean}"), theme::LOVE)
+         (
+            format!("offline: {}", theme::clean_error(reason)),
+            palette.status_err,
+         )
       },
       ConnectionState::Reconnecting(info) => {
-         let remaining = info.next_retry.saturating_duration_since(Instant::now());
-         let secs = remaining.as_secs();
+         let secs = info
+            .next_retry
+            .saturating_duration_since(Instant::now())
+            .as_secs();
          let attempt = info.attempt;
          let text = record.last_error.as_deref().map_or_else(
             || format!("retry {attempt}/3 in {secs}s"),
             |err| format!("retry {attempt}/3 ({secs}s): {}", theme::clean_error(err)),
          );
-         (text, theme::GOLD)
+         (text, palette.status_warn)
       },
-      ConnectionState::Connecting => (String::from("connecting..."), theme::MUTED),
+      ConnectionState::Connecting => (String::from("connecting..."), palette.muted),
       ConnectionState::Online | ConnectionState::Stale => {
-         (String::from("waiting..."), theme::MUTED)
+         (String::from("waiting..."), palette.muted)
       },
    }
-}
-
-fn render_hint_bar(frame: &mut Frame, area: Rect, view: &OverviewView<'_>) {
-   if let Some(toast) = view.toast {
-      let line = Line::from(vec![
-         Span::styled(" ! ", theme::bold(theme::GOLD)),
-         Span::styled(toast, theme::foreground(theme::TEXT)),
-      ]);
-      frame.render_widget(Paragraph::new(line), area);
-      return;
-   }
-   let hint = if view.filter_active {
-      " type to filter  Enter apply  Esc cancel "
-   } else {
-      " j/k move  Enter/click detail  s/S sort  / filter  h hidden  r retry  R retry all  Space \
-       pause  ? help  q quit "
-   };
-   frame.render_widget(
-      Paragraph::new(hint).style(theme::foreground(theme::MUTED)),
-      area,
-   );
-}
-
-fn render_filter_bar(frame: &mut Frame, area: Rect, view: &OverviewView<'_>) {
-   let text = format!(" /{} ", view.filter_text);
-   frame.render_widget(
-      Paragraph::new(text).style(theme::foreground(theme::GOLD)),
-      area,
-   );
 }
