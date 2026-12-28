@@ -20,7 +20,10 @@ use crate::{
       Error,
       Result,
    },
-   types::HostSpec,
+   types::{
+      HostSpec,
+      TransportKind,
+   },
 };
 
 const DEFAULT_INTERVAL_MS: u64 = 1000;
@@ -46,9 +49,13 @@ pub struct Cli {
    #[pound(long, short = 'i', env = "SWARM_INTERVAL_MS", value_name = "MS")]
    pub interval_ms: Option<u64>,
 
-   /// Disable local /proc fast-path and always use SSH.
+   /// Disable local /proc fast-path and always use remote transport.
    #[pound(long)]
    pub no_local: bool,
+
+   /// Use quicsh (`qsh`) instead of `ssh` for remote hosts.
+   #[pound(long)]
+   pub qsh: bool,
 
    /// Show hosts marked hidden on startup.
    #[pound(long)]
@@ -80,15 +87,27 @@ impl AppConfig {
          .and_then(|config| config.local_fast_path)
          .unwrap_or(true)
          && !cli.no_local;
+      let default_transport = if cli.qsh {
+         TransportKind::Qsh
+      } else {
+         file_config
+            .as_ref()
+            .and_then(|config| config.transport)
+            .unwrap_or(TransportKind::Ssh)
+      };
       let mut hosts = if cli.hosts.is_empty() {
          match file_config {
             Some(config) if !config.hosts.is_empty() => {
-               config.hosts.into_iter().map(host_entry_to_spec).collect()
+               config
+                  .hosts
+                  .into_iter()
+                  .map(|entry| host_entry_to_spec(entry, default_transport))
+                  .collect()
             },
-            _ => discover_ssh_hosts(cli),
+            _ => discover_ssh_hosts(cli, default_transport),
          }
       } else {
-         cli_host_specs(cli)
+         cli_host_specs(cli, default_transport)
       };
       if hosts.is_empty() {
          return Err(Error::NoHosts);
@@ -108,6 +127,7 @@ struct FileConfig {
    interval_ms:     Option<Located<u64>>,
    show_hidden:     Option<bool>,
    local_fast_path: Option<bool>,
+   transport:       Option<TransportKind>,
    hosts:           Vec<HostEntry>,
 }
 
@@ -119,6 +139,7 @@ struct HostEntry {
    arch_hint: Option<String>,
    hidden:    bool,
    ssh_args:  Vec<String>,
+   transport: Option<TransportKind>,
    line:      usize,
 }
 
@@ -131,6 +152,7 @@ impl HostEntry {
          arch_hint: None,
          hidden: false,
          ssh_args: Vec::new(),
+         transport: None,
          line,
       }
    }
@@ -231,6 +253,7 @@ impl<'path> TomlParser<'path> {
          interval_ms:     None,
          show_hidden:     None,
          local_fast_path: None,
+         transport:       None,
          hosts:           Vec::new(),
       };
       loop {
@@ -308,10 +331,14 @@ impl<'path> TomlParser<'path> {
          },
          ("show_hidden", Value::Bool(show)) => config.show_hidden = Some(show),
          ("local_fast_path", Value::Bool(enabled)) => config.local_fast_path = Some(enabled),
+         ("transport", Value::Str(kind)) => {
+            config.transport = Some(self.parse_transport(&kind)?);
+         },
          ("interval_ms", _) => return Err(self.type_error(key, "an integer")),
          ("show_hidden" | "local_fast_path", _) => {
             return Err(self.type_error(key, "a boolean"));
          },
+         ("transport", _) => return Err(self.type_error(key, "a string (`\"ssh\"` or `\"qsh\"`)")),
          _ => return Err(self.error(format!("unknown key `{key}`"))),
       }
       Ok(())
@@ -325,14 +352,30 @@ impl<'path> TomlParser<'path> {
          ("arch", Value::Str(arch)) => entry.arch_hint = Some(arch),
          ("hidden", Value::Bool(hidden)) => entry.hidden = hidden,
          ("ssh_args", Value::StrArray(args)) => entry.ssh_args = args,
+         ("transport", Value::Str(kind)) => {
+            entry.transport = Some(self.parse_transport(&kind)?);
+         },
          ("name" | "target" | "label" | "arch", _) => {
             return Err(self.type_error(key, "a string"));
          },
+         ("transport", _) => return Err(self.type_error(key, "a string (`\"ssh\"` or `\"qsh\"`)")),
          ("hidden", _) => return Err(self.type_error(key, "a boolean")),
          ("ssh_args", _) => return Err(self.type_error(key, "an array of strings")),
          _ => return Err(self.error(format!("unknown host key `{key}`"))),
       }
       Ok(())
+   }
+
+   fn parse_transport(&self, raw: &str) -> Result<TransportKind> {
+      match raw {
+         "ssh" => Ok(TransportKind::Ssh),
+         "qsh" => Ok(TransportKind::Qsh),
+         _ => {
+            Err(self.error(format!(
+               "unsupported transport `{raw}` (expected `ssh` or `qsh`)"
+            )))
+         },
+      }
    }
 
    fn parse_value(&mut self) -> Result<Value> {
@@ -536,15 +579,15 @@ fn resolve_interval(cli: &Cli, file_config: Option<&FileConfig>) -> Result<Durat
    Ok(Duration::from_millis(milliseconds))
 }
 
-fn cli_host_specs(cli: &Cli) -> Vec<HostSpec> {
+fn cli_host_specs(cli: &Cli, transport: TransportKind) -> Vec<HostSpec> {
    let mut hosts = Vec::with_capacity(cli.hosts.len());
    for argument in &cli.hosts {
-      hosts.push(parse_host_argument(argument));
+      hosts.push(parse_host_argument(argument, transport));
    }
    hosts
 }
 
-fn parse_host_argument(argument: &str) -> HostSpec {
+fn parse_host_argument(argument: &str, transport: TransportKind) -> HostSpec {
    let (name, target) = match argument.split_once('=') {
       Some((alias, ssh_target)) if !alias.is_empty() => (alias, non_empty_string(ssh_target)),
       _ => (argument, None),
@@ -557,10 +600,11 @@ fn parse_host_argument(argument: &str) -> HostSpec {
       arch_hint: None,
       hidden: false,
       is_local: false,
+      transport,
    }
 }
 
-fn host_entry_to_spec(entry: HostEntry) -> HostSpec {
+fn host_entry_to_spec(entry: HostEntry, default_transport: TransportKind) -> HostSpec {
    HostSpec {
       name:      entry.name,
       target:    entry.target,
@@ -569,6 +613,7 @@ fn host_entry_to_spec(entry: HostEntry) -> HostSpec {
       arch_hint: entry.arch_hint,
       hidden:    entry.hidden,
       is_local:  false,
+      transport: entry.transport.unwrap_or(default_transport),
    }
 }
 
@@ -632,7 +677,7 @@ fn is_local_target(target: &str, local_hostname: Option<&str>) -> bool {
    local_hostname.is_some_and(|hostname| target.eq_ignore_ascii_case(hostname))
 }
 
-fn discover_ssh_hosts(cli: &Cli) -> Vec<HostSpec> {
+fn discover_ssh_hosts(cli: &Cli, transport: TransportKind) -> Vec<HostSpec> {
    let explicit = cli.ssh_config.is_some();
    let mut queue = ssh_config_queue(cli);
    let mut visited = HashSet::new();
@@ -648,7 +693,8 @@ fn discover_ssh_hosts(cli: &Cli) -> Vec<HostSpec> {
       let (blocks, includes) = parse_ssh_config(&content);
       for block in &blocks {
          for pattern in &block.patterns {
-            let Some(host) = ssh_pattern_host(pattern, block.user.as_deref(), explicit) else {
+            let Some(host) = ssh_pattern_host(pattern, block.user.as_deref(), explicit, transport)
+            else {
                continue;
             };
             if seen_names.insert(host.name.to_lowercase()) {
@@ -731,8 +777,18 @@ fn split_keyword(line: &str) -> Option<(&str, &str)> {
    Some((keyword, rest))
 }
 
-fn ssh_pattern_host(pattern: &str, user: Option<&str>, explicit: bool) -> Option<HostSpec> {
-   if pattern.contains('*') || pattern.contains('?') || pattern.starts_with('!') {
+fn ssh_pattern_host(
+   pattern: &str,
+   user: Option<&str>,
+   explicit: bool,
+   transport: TransportKind,
+) -> Option<HostSpec> {
+   if pattern.contains('*')
+      || pattern.contains('?')
+      || pattern.contains('/')
+      || pattern.starts_with('!')
+      || pattern.starts_with('.')
+   {
       return None;
    }
    if IGNORED_SSH_HOSTS
@@ -744,17 +800,18 @@ fn ssh_pattern_host(pattern: &str, user: Option<&str>, explicit: bool) -> Option
    if user.is_some_and(|name| name.eq_ignore_ascii_case("git")) {
       return None;
    }
-   if !explicit && pattern.starts_with("cfarm") {
+   if !explicit && (pattern.starts_with("cfarm") || pattern.starts_with("review-ssh.")) {
       return None;
    }
    Some(HostSpec {
-      name:      pattern.to_owned(),
-      target:    None,
-      ssh_args:  Vec::new(),
-      label:     None,
+      name: pattern.to_owned(),
+      target: None,
+      ssh_args: Vec::new(),
+      label: None,
       arch_hint: None,
-      hidden:    false,
-      is_local:  false,
+      hidden: false,
+      is_local: false,
+      transport,
    })
 }
 

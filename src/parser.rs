@@ -739,15 +739,7 @@ pub fn parse_df_mounts(text: &str) -> Vec<RawMount> {
       };
       let device = fields[0];
       let mount_point = fields[5..].join(" ");
-      if mount_point != "/"
-         && matches!(
-            device,
-            "tmpfs" | "devtmpfs" | "overlay" | "squashfs" | "proc" | "sysfs" | "devfs" | "efivarfs"
-         )
-      {
-         continue;
-      }
-      if mount_point != "/" && device.starts_with("map ") {
+      if mount_point != "/" && is_pseudo_mount(device, &mount_point) {
          continue;
       }
       mounts.push(RawMount {
@@ -759,6 +751,44 @@ pub fn parse_df_mounts(text: &str) -> Vec<RawMount> {
       });
    }
    mounts
+}
+
+fn is_pseudo_mount(device: &str, mount_point: &str) -> bool {
+   if matches!(
+      device,
+      "none"
+         | "ramfs"
+         | "tmpfs"
+         | "devtmpfs"
+         | "overlay"
+         | "squashfs"
+         | "proc"
+         | "sysfs"
+         | "devfs"
+         | "efivarfs"
+         | "nsfs"
+         | "pstore"
+         | "bpf"
+         | "tracefs"
+         | "securityfs"
+         | "debugfs"
+         | "configfs"
+         | "mqueue"
+         | "hugetlbfs"
+         | "fusectl"
+         | "portal"
+         | "gvfsd-fuse"
+   ) || device.starts_with("map ")
+      || device.starts_with("cgroup")
+   {
+      return true;
+   }
+   mount_point.starts_with("/run/")
+      || mount_point == "/run"
+      || mount_point.starts_with("/dev")
+      || mount_point.starts_with("/proc")
+      || mount_point.starts_with("/sys")
+      || mount_point.starts_with("/System/Volumes/")
 }
 
 #[must_use]
@@ -850,7 +880,9 @@ fn parse_load_section(text: &str) -> Option<RawLoadAvg> {
       }
    }
    let mut result = parse_proc_loadavg(load_line?, uptime_line)?;
-   if let (Some(now), Some(boot)) = (now_epoch, boot_epoch) {
+   if let (Some(now), Some(boot)) = (now_epoch, boot_epoch)
+      && boot > 1_000_000_000
+   {
       result.uptime_secs = now.checked_sub(boot);
    }
    Some(result)
@@ -909,6 +941,7 @@ fn parse_gpu_section(text: &str) -> Vec<RawGpu> {
          power_milliwatts: parse_gpu_opt(fields[8], |val| val.parse::<u32>().ok()),
       });
    }
+   gpus.sort_by_key(|gpu| gpu.index);
    gpus
 }
 

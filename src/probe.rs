@@ -443,7 +443,31 @@ fn collect_linux_gpus() -> Vec<RawGpu> {
    if have_nvidia_smi {
       gpus.extend(collect_nvidia_gpus());
    }
+   gpus.sort_by_key(|gpu| gpu.index);
    gpus
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_pci_gpu_name(vendor: GpuVendor, device_hex: &str) -> Option<String> {
+   let trimmed = device_hex.trim();
+   let clean = trimmed
+      .strip_prefix("0x")
+      .or_else(|| trimmed.strip_prefix("0X"))
+      .unwrap_or(trimmed);
+   let device_id = u16::from_str_radix(clean, 16).ok()?;
+   let known = match (vendor, device_id) {
+      (GpuVendor::Amd, 0x7550) => Some("RX 9070 XT"),
+      (GpuVendor::Amd, 0x7551) => Some("Radeon AI PRO R9700"),
+      (GpuVendor::Amd, 0x744C) => Some("RX 7900 XTX/XT"),
+      (GpuVendor::Amd, 0x747E) => Some("RX 7800 XT"),
+      (GpuVendor::Amd, 0x7480) => Some("RX 7600"),
+      (GpuVendor::Amd, 0x13C0 | 0x164E) => Some("Radeon Graphics"),
+      (GpuVendor::Amd, 0x150E | 0x15BF | 0x15C8) => Some("Radeon 890M/780M"),
+      (GpuVendor::Intel, 0x56A0..=0x56AF) => Some("Arc Alchemist"),
+      (GpuVendor::Intel, 0xE20B | 0xE20C) => Some("Arc Battlemage"),
+      _ => None,
+   };
+   known.map(str::to_owned)
 }
 
 #[cfg(target_os = "linux")]
@@ -462,6 +486,10 @@ fn read_active_gpu(card_path: &Path, card_name: String, index: u32, vendor: GpuV
       .and_then(|value| u32::try_from(value).ok());
    let name = read_non_empty(&card_path.join("device/product_name"))
       .or_else(|| read_non_empty(&card_path.join("device/marketing_name")))
+      .or_else(|| {
+         let device_id = read_non_empty(&card_path.join("device/device"))?;
+         resolve_pci_gpu_name(vendor, &device_id)
+      })
       .unwrap_or(card_name);
    RawGpu {
       index,
@@ -530,9 +558,9 @@ fn collect_linux_procs() -> Vec<RawProc> {
 
 const SCRIPT_TEMPLATE: &str = r#"OS=$(uname -s)
 if [ "$OS" = "Darwin" ]; then
-   BOOT_SEC=$(sysctl -n kern.boottime 2>/dev/null | sed -n 's/.*sec = \([0-9]*\).*/\1/p')
+   BOOT_SEC=$(sysctl -n kern.boottime 2>/dev/null | sed -n 's/.*{ sec = \([0-9]*\).*/\1/p')
    [ -n "$BOOT_SEC" ] || BOOT_SEC=0
-   echo "@HELLO os=darwin arch=$(uname -m) host=$(hostname -s 2>/dev/null || hostname) cpus=$(sysctl -n hw.ncpu 2>/dev/null || echo 1) mem_total=$(sysctl -n hw.memsize 2>/dev/null || echo 0) page_size=$(sysctl -n hw.pagesize 2>/dev/null || echo 16384) boot=$(sysctl -n kern.boottime 2>/dev/null | sed -n 's/.*sec = \([0-9]*\).*/\1/p')"
+   echo "@HELLO os=darwin arch=$(uname -m) host=$(hostname -s 2>/dev/null || hostname) cpus=$(sysctl -n hw.ncpu 2>/dev/null || echo 1) mem_total=$(sysctl -n hw.memsize 2>/dev/null || echo 0) page_size=$(sysctl -n hw.pagesize 2>/dev/null || echo 16384) boot=$BOOT_SEC"
    echo "@CPUINFO"
    printf 'model name : %s\n' "$(sysctl -n machdep.cpu.brand_string 2>/dev/null || sysctl -n hw.model 2>/dev/null || echo Apple)"
    echo "@END_HELLO"
@@ -697,7 +725,15 @@ else
             gpu_name=$(cat "$card/device/marketing_name" 2>/dev/null)
          fi
          if [ -z "$gpu_name" ]; then
-            gpu_name=$card_name
+            pci_dev=$(cat "$card/device/device" 2>/dev/null)
+            case "$gpu_vendor:$pci_dev" in
+               amd:0x7550) gpu_name="RX 9070 XT" ;;
+               amd:0x7551) gpu_name="Radeon AI PRO R9700" ;;
+               amd:0x744c) gpu_name="RX 7900 XTX/XT" ;;
+               amd:0x13c0|amd:0x164e) gpu_name="Radeon Graphics" ;;
+               amd:0x150e|amd:0x15bf|amd:0x15c8) gpu_name="Radeon 890M/780M" ;;
+               *) gpu_name=$card_name ;;
+            esac
          fi
          printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$idx" "$gpu_vendor" active "$gpu_name" "$busy_tenths" "$vram_used" "$vram_total" "$temp_milli" "$power_mw"
       done

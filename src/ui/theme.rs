@@ -18,47 +18,93 @@ pub const FOAM: Color = Color::Rgb(0x9C, 0xCF, 0xD8);
 pub const IRIS: Color = Color::Rgb(0xC4, 0xA7, 0xE7);
 pub const HIGHLIGHT_MED: Color = Color::Rgb(0x40, 0x3D, 0x52);
 
+#[must_use]
 pub const fn foreground(color: Color) -> Style {
    Style::new().fg(color)
 }
 
+#[must_use]
+pub const fn bold(color: Color) -> Style {
+   Style::new().fg(color).add_modifier(Modifier::BOLD)
+}
+
+#[must_use]
 pub const fn selected_row() -> Style {
    Style::new().fg(IRIS).bg(OVERLAY)
 }
 
+#[must_use]
 pub const fn dimmed(color: Color) -> Style {
    Style::new().fg(color).add_modifier(Modifier::DIM)
 }
 
-/// Maps a percentage in tenths (`0..=1000`) onto the cool-to-hot palette ramp.
 #[must_use]
 pub const fn pct_color(tenths: u16) -> Color {
-   if tenths < 400 {
+   if tenths < 350 {
       PINE
-   } else if tenths < 700 {
+   } else if tenths < 650 {
       FOAM
-   } else if tenths < 900 {
+   } else if tenths < 850 {
       GOLD
    } else {
       LOVE
    }
 }
 
-/// Maps a temperature in millidegrees Celsius onto a thermal color ramp.
 #[must_use]
 pub const fn temp_color(temp_milli: i32) -> Color {
-   if temp_milli < 30_000 {
-      PINE
-   } else if temp_milli < 50_000 {
+   if temp_milli < 45_000 {
       FOAM
-   } else if temp_milli < 70_000 {
+   } else if temp_milli < 65_000 {
+      PINE
+   } else if temp_milli < 80_000 {
       GOLD
    } else {
       LOVE
    }
 }
 
-/// Returns the status glyph and its style for a connection state.
+/// Vertical Rose Pine gradient for filled CPU area graphs (row 0 = top).
+#[must_use]
+#[expect(
+   clippy::integer_division,
+   clippy::integer_division_remainder_used,
+   reason = "mapping graph row index onto vertical color bands"
+)]
+pub const fn cpu_graph_color(row_from_top: usize, total_rows: usize) -> Color {
+   if total_rows <= 1 {
+      return FOAM;
+   }
+   let pct_from_top = (row_from_top * 100) / (total_rows - 1);
+   if pct_from_top < 25 {
+      LOVE
+   } else if pct_from_top < 50 {
+      GOLD
+   } else if pct_from_top < 78 {
+      FOAM
+   } else {
+      PINE
+   }
+}
+
+#[must_use]
+pub const fn net_rx_color(row_from_top: usize, total_rows: usize) -> Color {
+   if total_rows > 2 && row_from_top == total_rows - 1 {
+      PINE
+   } else {
+      FOAM
+   }
+}
+
+#[must_use]
+pub const fn net_tx_color(row_from_top: usize, total_rows: usize) -> Color {
+   if total_rows > 2 && row_from_top == total_rows - 1 {
+      LOVE
+   } else {
+      ROSE
+   }
+}
+
 #[must_use]
 pub const fn status_style(state: &ConnectionState) -> (char, Style) {
    match *state {
@@ -68,4 +114,31 @@ pub const fn status_style(state: &ConnectionState) -> (char, Style) {
       ConnectionState::Reconnecting(_) => ('\u{25cb}', foreground(GOLD)),
       ConnectionState::Offline(_) => ('\u{2715}', foreground(LOVE)),
    }
+}
+
+/// Strips verbose ssh/qsh transport prefixes to keep error text crisp in
+/// tables.
+#[must_use]
+pub fn clean_error(raw: &str) -> String {
+   let first_line = raw
+      .lines()
+      .map(str::trim)
+      .find(|line| !line.is_empty())
+      .unwrap_or(raw)
+      .trim();
+   let without_error = first_line
+      .strip_prefix("Error:")
+      .map_or(first_line, str::trim);
+   let without_ssh = without_error
+      .strip_prefix("ssh:")
+      .map_or(without_error, str::trim);
+   let stripped = if let Some(pos) = without_ssh.find(": ")
+      && (without_ssh.starts_with("connect to host ") || without_ssh.contains('@'))
+   {
+      without_ssh.get(pos + 2..).map_or(without_ssh, str::trim)
+   } else {
+      without_ssh
+   };
+   let without_fatal = stripped.strip_prefix("fatal:").map_or(stripped, str::trim);
+   without_fatal.to_owned()
 }

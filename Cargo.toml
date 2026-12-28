@@ -14,7 +14,12 @@ categories   = [ "command-line-utilities" ]
 crossterm = { version = "0.29.0", default-features = false, features = [ "events" ] }
 flub      = "0.1.0"
 pound     = "0.6.2"
+quicsh    = { git = "https://github.com/amaanq/quicsh", default-features = false, optional = true }
 ratatui   = { version = "0.30.2", default-features = false, features = [ "crossterm" ] }
+
+[features]
+default = []
+quicsh  = [ "dep:quicsh" ]
 
 [lints.clippy]
 cargo    = { level = "warn", priority = -1 }

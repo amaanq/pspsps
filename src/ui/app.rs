@@ -1,16 +1,28 @@
 use std::{
    cmp::Ordering,
+   io,
    sync::mpsc::Receiver,
-   time::Duration,
+   time::{
+      Duration,
+      Instant,
+   },
 };
 
-use crossterm::event::{
-   self,
-   Event,
-   KeyCode,
-   KeyEvent,
-   KeyEventKind,
-   KeyModifiers,
+use crossterm::{
+   event::{
+      self,
+      DisableMouseCapture,
+      EnableMouseCapture,
+      Event,
+      KeyCode,
+      KeyEvent,
+      KeyEventKind,
+      KeyModifiers,
+      MouseButton,
+      MouseEvent,
+      MouseEventKind,
+   },
+   execute,
 };
 use ratatui::{
    DefaultTerminal,
@@ -18,6 +30,7 @@ use ratatui::{
    layout::{
       Constraint,
       Layout,
+      Position,
       Rect,
    },
    style::Modifier,
@@ -59,10 +72,12 @@ use crate::{
    },
    ui::{
       detail::{
+         DetailHitboxes,
          DetailView,
          render_detail,
       },
       overview::{
+         OverviewHitbox,
          OverviewView,
          SortOrder,
          render_overview,
@@ -71,16 +86,17 @@ use crate::{
    },
 };
 
-const FRAME_TIME: Duration = Duration::from_millis(33);
+const POLL_TIMEOUT: Duration = Duration::from_millis(50);
+const TOAST_TTL: Duration = Duration::from_secs(3);
+const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(400);
 
-/// A host tracked by the TUI, pairing its spec with live connection and metrics
-/// state.
 pub struct HostRecord {
    pub spec:       HostSpec,
    pub state:      ConnectionState,
    pub last_error: Option<String>,
    pub metrics:    HostMetrics,
    pub cwd_cache:  Option<(u32, Option<String>)>,
+   pub rtt_micros: Option<u32>,
 }
 
 impl HostRecord {
@@ -91,11 +107,22 @@ impl HostRecord {
          last_error: None,
          metrics: HostMetrics::new(),
          cwd_cache: None,
+         rtt_micros: None,
       }
+   }
+
+   #[must_use]
+   pub const fn is_reachable(&self) -> bool {
+      self.metrics.snapshot().is_some()
+         && matches!(self.state, ConnectionState::Online | ConnectionState::Stale)
+   }
+
+   #[must_use]
+   pub const fn has_data(&self) -> bool {
+      self.metrics.snapshot().is_some()
    }
 }
 
-/// Which screen the TUI is currently showing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Screen {
    Overview,
@@ -108,6 +135,16 @@ struct FilterInput {
    active: bool,
 }
 
+struct Toast {
+   message:    String,
+   expires_at: Instant,
+}
+
+struct ClickTrack {
+   row: usize,
+   at:  Instant,
+}
+
 struct OverviewState {
    selected:    usize,
    sort_key:    HostSortKey,
@@ -115,6 +152,8 @@ struct OverviewState {
    show_hidden: bool,
    filter:      FilterInput,
    table_state: TableState,
+   hitbox:      OverviewHitbox,
+   last_click:  Option<ClickTrack>,
 }
 
 struct DetailState {
@@ -126,37 +165,45 @@ struct DetailState {
    filter:        FilterInput,
    table_state:   TableState,
    inspected_pid: Option<u32>,
+   hitboxes:      DetailHitboxes,
+   last_click:    Option<ClickTrack>,
 }
 
-/// Owns terminal initialization and guarantees restoration on every exit path.
 struct TerminalGuard {
    terminal: DefaultTerminal,
 }
 
 impl TerminalGuard {
    fn new() -> Self {
-      Self {
-         terminal: ratatui::init(),
-      }
+      let terminal = ratatui::init();
+      let _ = execute!(io::stdout(), EnableMouseCapture);
+      Self { terminal }
    }
 }
 
 impl Drop for TerminalGuard {
    fn drop(&mut self) {
+      let _ = execute!(io::stdout(), DisableMouseCapture);
       ratatui::restore();
    }
 }
 
-/// Main TUI application state.
+struct AppFlags {
+   paused:    bool,
+   show_help: bool,
+   quit:      bool,
+}
+
 pub struct App<'mgr> {
    records:          Vec<HostRecord>,
    manager:          &'mgr FleetManager,
    events:           &'mgr Receiver<HostEvent>,
    poll_interval_ms: u64,
    screen:           Screen,
-   paused:           bool,
-   show_help:        bool,
-   quit:             bool,
+   flags:            AppFlags,
+   needs_redraw:     bool,
+   toast:            Option<Toast>,
+   last_tick_redraw: Instant,
    overview:         OverviewState,
    detail:           DetailState,
 }
@@ -175,9 +222,14 @@ impl<'mgr> App<'mgr> {
          events,
          poll_interval_ms: u64::try_from(app_config.interval.as_millis()).unwrap_or(u64::MAX),
          screen: Screen::Overview,
-         paused: false,
-         show_help: false,
-         quit: false,
+         flags: AppFlags {
+            paused:    false,
+            show_help: false,
+            quit:      false,
+         },
+         needs_redraw: true,
+         toast: None,
+         last_tick_redraw: Instant::now(),
          overview: OverviewState {
             selected: 0,
             sort_key: HostSortKey::Name,
@@ -185,6 +237,8 @@ impl<'mgr> App<'mgr> {
             show_hidden,
             filter: FilterInput::default(),
             table_state: TableState::default(),
+            hitbox: OverviewHitbox::default(),
+            last_click: None,
          },
          detail: DetailState {
             host_id:       0,
@@ -195,28 +249,71 @@ impl<'mgr> App<'mgr> {
             filter:        FilterInput::default(),
             table_state:   TableState::default(),
             inspected_pid: None,
+            hitboxes:      DetailHitboxes::default(),
+            last_click:    None,
          },
       }
    }
 
    fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
-      while !self.quit {
-         self.drain_events();
-         terminal.draw(|frame| self.render(frame)).map_err(|err| {
-            Error::Terminal {
-               action: "drawing frame",
-               cause:  err,
-            }
-         })?;
-         self.handle_input()?;
+      while !self.flags.quit {
+         if self.drain_events() {
+            self.needs_redraw = true;
+         }
+         self.expire_toast();
+         if self.has_reconnecting_hosts()
+            && self.last_tick_redraw.elapsed() >= Duration::from_secs(1)
+         {
+            self.needs_redraw = true;
+            self.last_tick_redraw = Instant::now();
+         }
+         if self.needs_redraw {
+            terminal.draw(|frame| self.render(frame)).map_err(|err| {
+               Error::Terminal {
+                  action: "drawing frame",
+                  cause:  err,
+               }
+            })?;
+            self.needs_redraw = false;
+         }
+         if self.handle_input()? {
+            self.needs_redraw = true;
+         }
       }
       Ok(())
    }
 
-   fn drain_events(&mut self) {
+   fn has_reconnecting_hosts(&self) -> bool {
+      self
+         .records
+         .iter()
+         .any(|record| matches!(record.state, ConnectionState::Reconnecting(_)))
+   }
+
+   fn expire_toast(&mut self) {
+      if let Some(ref toast) = self.toast
+         && Instant::now() >= toast.expires_at
+      {
+         self.toast = None;
+         self.needs_redraw = true;
+      }
+   }
+
+   fn set_toast(&mut self, message: String) {
+      self.toast = Some(Toast {
+         message,
+         expires_at: Instant::now() + TOAST_TTL,
+      });
+      self.needs_redraw = true;
+   }
+
+   fn drain_events(&mut self) -> bool {
+      let mut received = false;
       while let Ok(event) = self.events.try_recv() {
          self.apply_event(event);
+         received = true;
       }
+      received
    }
 
    fn apply_event(&mut self, event: HostEvent) {
@@ -227,9 +324,11 @@ impl<'mgr> App<'mgr> {
                   ConnectionState::Online => record.last_error = None,
                   ConnectionState::Offline(ref reason) => {
                      record.last_error = Some(reason.clone());
+                     record.rtt_micros = None;
                   },
                   ConnectionState::Connecting | ConnectionState::Reconnecting(_) => {
                      record.metrics.reset_counters();
+                     record.rtt_micros = None;
                   },
                   ConnectionState::Stale => {},
                }
@@ -242,7 +341,7 @@ impl<'mgr> App<'mgr> {
             }
          },
          HostEvent::Frame { host_id, frame } => {
-            if self.paused {
+            if self.flags.paused {
                return;
             }
             if let Some(record) = self.records.get_mut(host_id) {
@@ -254,43 +353,186 @@ impl<'mgr> App<'mgr> {
                record.cwd_cache = Some((pid, cwd));
             }
          },
+         HostEvent::Rtt {
+            host_id,
+            rtt_micros,
+         } => {
+            if let Some(record) = self.records.get_mut(host_id) {
+               record.rtt_micros = Some(rtt_micros);
+            }
+         },
       }
    }
 
-   fn handle_input(&mut self) -> Result<()> {
-      if !event::poll(FRAME_TIME).map_err(|err| {
+   fn handle_input(&mut self) -> Result<bool> {
+      if !event::poll(POLL_TIMEOUT).map_err(|err| {
          Error::Terminal {
-            action: "polling keyboard",
+            action: "polling terminal events",
             cause:  err,
          }
       })? {
-         return Ok(());
+         return Ok(false);
       }
-      match event::read().map_err(|err| {
-         Error::Terminal {
-            action: "reading keyboard",
-            cause:  err,
-         }
-      })? {
-         Event::Key(key_event) => {
-            if key_event.kind == KeyEventKind::Release {
-               return Ok(());
+      let mut dirty = false;
+      loop {
+         match event::read().map_err(|err| {
+            Error::Terminal {
+               action: "reading terminal event",
+               cause:  err,
             }
-            self.handle_key(key_event);
-         },
-         Event::Resize(..)
-         | Event::FocusGained
-         | Event::FocusLost
-         | Event::Mouse(_)
-         | Event::Paste(_) => {},
+         })? {
+            Event::Key(key_event) => {
+               if key_event.kind != KeyEventKind::Release {
+                  self.handle_key(key_event);
+                  dirty = true;
+               }
+            },
+            Event::Mouse(mouse_event) => {
+               if self.handle_mouse(mouse_event) {
+                  dirty = true;
+               }
+            },
+            Event::Resize(..) => dirty = true,
+            Event::FocusGained | Event::FocusLost | Event::Paste(_) => {},
+         }
+         if !event::poll(Duration::ZERO).unwrap_or(false) {
+            break;
+         }
       }
-      Ok(())
+      Ok(dirty)
+   }
+
+   fn handle_mouse(&mut self, mouse: MouseEvent) -> bool {
+      if self.flags.show_help {
+         if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+            self.flags.show_help = false;
+            return true;
+         }
+         return false;
+      }
+      match self.screen {
+         Screen::Overview => self.handle_overview_mouse(mouse),
+         Screen::Detail => self.handle_detail_mouse(mouse),
+      }
+   }
+
+   fn handle_overview_mouse(&mut self, mouse: MouseEvent) -> bool {
+      let pos = Position::new(mouse.column, mouse.row);
+      match mouse.kind {
+         MouseEventKind::ScrollDown => {
+            self.move_selection(3);
+            true
+         },
+         MouseEventKind::ScrollUp => {
+            self.move_selection(-3);
+            true
+         },
+         MouseEventKind::Down(MouseButton::Left) => {
+            let area = self.overview.hitbox.table_rows_area;
+            if !area.contains(pos) {
+               return false;
+            }
+            let row_offset = usize::from(mouse.row.saturating_sub(area.y));
+            let clicked_row = self
+               .overview
+               .hitbox
+               .scroll_offset
+               .saturating_add(row_offset);
+            let visible = self.visible_hosts();
+            if clicked_row >= visible.len() {
+               return false;
+            }
+            let now = Instant::now();
+            let is_double = self.overview.last_click.as_ref().is_some_and(|prev| {
+               prev.row == clicked_row
+                  && now.saturating_duration_since(prev.at) <= DOUBLE_CLICK_WINDOW
+            });
+            let was_selected = self.overview.selected == clicked_row;
+            self.overview.selected = clicked_row;
+            self.overview.table_state.select(Some(clicked_row));
+            self.overview.last_click = Some(ClickTrack {
+               row: clicked_row,
+               at:  now,
+            });
+            if is_double || was_selected {
+               self.try_open_detail(visible[clicked_row]);
+            }
+            true
+         },
+         MouseEventKind::Down(_)
+         | MouseEventKind::Up(_)
+         | MouseEventKind::Drag(_)
+         | MouseEventKind::Moved
+         | MouseEventKind::ScrollLeft
+         | MouseEventKind::ScrollRight => false,
+      }
+   }
+
+   fn handle_detail_mouse(&mut self, mouse: MouseEvent) -> bool {
+      let pos = Position::new(mouse.column, mouse.row);
+      match mouse.kind {
+         MouseEventKind::ScrollDown => {
+            self.scroll_proc(3);
+            true
+         },
+         MouseEventKind::ScrollUp => {
+            self.scroll_proc(-3);
+            true
+         },
+         MouseEventKind::Down(MouseButton::Left) => {
+            if self.detail.hitboxes.prev_host.contains(pos) {
+               self.switch_detail_host(-1);
+               return true;
+            }
+            if self.detail.hitboxes.next_host.contains(pos) {
+               self.switch_detail_host(1);
+               return true;
+            }
+            for (boxed, rect) in self.detail.hitboxes.box_toggles {
+               if rect.contains(pos) {
+                  self.detail.boxes.toggle(boxed);
+                  return true;
+               }
+            }
+            let area = self.detail.hitboxes.proc_rows_area;
+            if area.contains(pos) {
+               let row_offset = usize::from(mouse.row.saturating_sub(area.y));
+               let clicked_row = self.detail.hitboxes.proc_offset.saturating_add(row_offset);
+               let count = self.current_proc_rows().len();
+               if clicked_row >= count {
+                  return false;
+               }
+               let now = Instant::now();
+               let is_double = self.detail.last_click.as_ref().is_some_and(|prev| {
+                  prev.row == clicked_row
+                     && now.saturating_duration_since(prev.at) <= DOUBLE_CLICK_WINDOW
+               });
+               let was_selected = self.detail.table_state.selected() == Some(clicked_row);
+               self.detail.table_state.select(Some(clicked_row));
+               self.detail.last_click = Some(ClickTrack {
+                  row: clicked_row,
+                  at:  now,
+               });
+               if is_double || was_selected {
+                  self.toggle_proc_inspector();
+               }
+               return true;
+            }
+            false
+         },
+         MouseEventKind::Down(_)
+         | MouseEventKind::Up(_)
+         | MouseEventKind::Drag(_)
+         | MouseEventKind::Moved
+         | MouseEventKind::ScrollLeft
+         | MouseEventKind::ScrollRight => false,
+      }
    }
 
    fn handle_key(&mut self, key: KeyEvent) {
-      if self.show_help {
+      if self.flags.show_help {
          if matches!(key.code, KeyCode::Char('?' | 'q') | KeyCode::Esc) {
-            self.show_help = false;
+            self.flags.show_help = false;
          }
          return;
       }
@@ -302,11 +544,14 @@ impl<'mgr> App<'mgr> {
 
       match (key.code, key.modifiers) {
          (KeyCode::Char('q'), KeyModifiers::NONE) | (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
-            self.quit = true;
+            self.flags.quit = true;
          },
-         (KeyCode::Char(' '), _) => self.paused = !self.paused,
-         (KeyCode::Char('?'), _) => self.show_help = true,
-         (KeyCode::Char('R'), _) => self.manager.reconnect_all(),
+         (KeyCode::Char(' '), _) => self.flags.paused = !self.flags.paused,
+         (KeyCode::Char('?'), _) => self.flags.show_help = true,
+         (KeyCode::Char('R'), _) => {
+            self.manager.reconnect_all();
+            self.set_toast(String::from("reconnecting all hosts"));
+         },
          _ => self.handle_screen_key(key),
       }
    }
@@ -361,9 +606,7 @@ impl<'mgr> App<'mgr> {
          (KeyCode::Enter, _) => {
             let visible = self.visible_hosts();
             if let Some(host_index) = visible.get(self.overview.selected).copied() {
-               self.detail.host_id = host_index;
-               self.screen = Screen::Detail;
-               self.detail.inspected_pid = None;
+               self.try_open_detail(host_index);
             }
          },
          (KeyCode::Char('s'), _) => self.overview.sort_key = self.overview.sort_key.next(),
@@ -373,11 +616,28 @@ impl<'mgr> App<'mgr> {
          (KeyCode::Char('r'), _) => {
             let visible = self.visible_hosts();
             if let Some(host_index) = visible.get(self.overview.selected).copied() {
+               let name = self.records[host_index].spec.name.clone();
                self.manager.reconnect(host_index);
+               self.set_toast(format!("reconnecting {name}"));
             }
          },
          _ => {},
       }
+   }
+
+   fn try_open_detail(&mut self, host_id: HostId) {
+      let Some(record) = self.records.get(host_id) else {
+         return;
+      };
+      if !record.has_data() {
+         let name = record.spec.name.clone();
+         self.set_toast(format!("{name} is unreachable, press r to retry"));
+         return;
+      }
+      self.detail.host_id = host_id;
+      self.screen = Screen::Detail;
+      self.detail.inspected_pid = None;
+      self.detail.table_state.select(Some(0));
    }
 
    fn handle_detail_key(&mut self, key: KeyEvent) {
@@ -412,7 +672,11 @@ impl<'mgr> App<'mgr> {
          (KeyCode::Char('t'), _) => self.detail.proc_tree = !self.detail.proc_tree,
          (KeyCode::Char('/'), _) => self.detail.filter.active = true,
          (KeyCode::Enter, _) => self.toggle_proc_inspector(),
-         (KeyCode::Char('r'), _) => self.manager.reconnect(self.detail.host_id),
+         (KeyCode::Char('r'), _) => {
+            let name = self.records[self.detail.host_id].spec.name.clone();
+            self.manager.reconnect(self.detail.host_id);
+            self.set_toast(format!("reconnecting {name}"));
+         },
          _ => {},
       }
    }
@@ -437,13 +701,21 @@ impl<'mgr> App<'mgr> {
       self.detail.table_state.select(Some(next));
    }
 
+   fn reachable_hosts(&self) -> Vec<HostId> {
+      self
+         .visible_hosts()
+         .into_iter()
+         .filter(|host_id| self.records[*host_id].has_data())
+         .collect()
+   }
+
    fn switch_detail_host(&mut self, delta: isize) {
-      let visible = self.visible_hosts();
-      let count = visible.len();
-      if count == 0 {
+      let reachable = self.reachable_hosts();
+      let count = reachable.len();
+      if count <= 1 {
          return;
       }
-      let current_pos = visible
+      let current_pos = reachable
          .iter()
          .position(|host| *host == self.detail.host_id)
          .unwrap_or(0);
@@ -458,8 +730,9 @@ impl<'mgr> App<'mgr> {
       } else {
          current_pos + 1
       };
-      self.detail.host_id = visible[next_pos];
+      self.detail.host_id = reachable[next_pos];
       self.detail.inspected_pid = None;
+      self.detail.table_state.select(Some(0));
    }
 
    fn toggle_proc_inspector(&mut self) {
@@ -517,6 +790,10 @@ impl<'mgr> App<'mgr> {
       indices.sort_by(|left, right| {
          let left_record = &self.records[*left];
          let right_record = &self.records[*right];
+         let group_order = host_group_rank(left_record).cmp(&host_group_rank(right_record));
+         if group_order != Ordering::Equal {
+            return group_order;
+         }
          let ordering = compare_hosts(left_record, right_record, sort_key);
          match sort_order {
             SortOrder::Ascending => ordering,
@@ -548,7 +825,7 @@ impl<'mgr> App<'mgr> {
          Screen::Overview => self.render_overview_screen(frame, area),
          Screen::Detail => self.render_detail_screen(frame, area),
       }
-      if self.show_help {
+      if self.flags.show_help {
          render_help_overlay(frame, area);
       }
    }
@@ -568,6 +845,7 @@ impl<'mgr> App<'mgr> {
          .iter()
          .filter(|record| record.spec.hidden && !self.overview.show_hidden)
          .count();
+      let toast = self.toast.as_ref().map(|item| item.message.as_str());
       let mut view = OverviewView {
          records: &self.records,
          visible_indices: &visible,
@@ -577,56 +855,75 @@ impl<'mgr> App<'mgr> {
          hidden_count,
          filter_active: self.overview.filter.active,
          filter_text: &self.overview.filter.text,
-         paused: self.paused,
+         paused: self.flags.paused,
          poll_interval_ms: self.poll_interval_ms,
+         toast,
          table_state: &mut self.overview.table_state,
+         hitbox: &mut self.overview.hitbox,
       };
       render_overview(frame, area, &mut view);
    }
 
    fn render_detail_screen(&mut self, frame: &mut Frame, area: Rect) {
-      let visible = self.visible_hosts();
-      let count = visible.len();
-      let current_pos = visible.iter().position(|host| *host == self.detail.host_id);
-      let prev_host = current_pos.map_or_else(
-         || String::from("--"),
-         |pos| {
+      let reachable = self.reachable_hosts();
+      let count = reachable.len();
+      let current_pos = reachable
+         .iter()
+         .position(|host| *host == self.detail.host_id);
+      let prev_host = if count > 1 {
+         current_pos.map(|pos| {
             let prev = if pos == 0 { count - 1 } else { pos - 1 };
-            self.records[visible[prev]].spec.name.clone()
-         },
-      );
-      let next_host = current_pos.map_or_else(
-         || String::from("--"),
-         |pos| {
+            self.records[reachable[prev]].spec.name.clone()
+         })
+      } else {
+         None
+      };
+      let next_host = if count > 1 {
+         current_pos.map(|pos| {
             let next = if pos + 1 >= count { 0 } else { pos + 1 };
-            self.records[visible[next]].spec.name.clone()
-         },
-      );
+            self.records[reachable[next]].spec.name.clone()
+         })
+      } else {
+         None
+      };
       let host_name = self.records[self.detail.host_id].spec.name.clone();
       let proc_rows = self.current_proc_rows();
       let cwd_cache = self.records[self.detail.host_id].cwd_cache.clone();
+      let toast = self.toast.as_ref().map(|item| item.message.as_str());
       let mut view = DetailView {
-         record:             &self.records[self.detail.host_id],
-         host_name:          &host_name,
-         prev_host:          &prev_host,
-         next_host:          &next_host,
-         boxes:              self.detail.boxes,
-         proc_sort_key:      self.detail.proc_sort_key,
-         proc_reversed:      self.detail.proc_reversed,
-         proc_tree_mode:     self.detail.proc_tree,
-         proc_filter:        &self.detail.filter.text,
+         record: &self.records[self.detail.host_id],
+         host_name: &host_name,
+         prev_host: prev_host.as_deref(),
+         next_host: next_host.as_deref(),
+         boxes: self.detail.boxes,
+         proc_sort_key: self.detail.proc_sort_key,
+         proc_reversed: self.detail.proc_reversed,
+         proc_tree_mode: self.detail.proc_tree,
+         proc_filter: &self.detail.filter.text,
          proc_filter_active: self.detail.filter.active,
-         proc_rows:          &proc_rows,
-         proc_table_state:   &mut self.detail.table_state,
-         inspected_pid:      self.detail.inspected_pid,
-         cwd_cache:          cwd_cache.as_ref(),
+         proc_rows: &proc_rows,
+         proc_table_state: &mut self.detail.table_state,
+         inspected_pid: self.detail.inspected_pid,
+         cwd_cache: cwd_cache.as_ref(),
+         toast,
+         hitboxes: &mut self.detail.hitboxes,
       };
       render_detail(frame, area, &mut view);
    }
 }
 
+const fn host_group_rank(record: &HostRecord) -> u8 {
+   if record.is_reachable() {
+      0
+   } else if matches!(record.state, ConnectionState::Connecting) {
+      1
+   } else {
+      2
+   }
+}
+
 fn render_help_overlay(frame: &mut Frame, area: Rect) {
-   let popup_area = centered_rect(60, 70, area);
+   let popup_area = centered_rect(60, 72, area);
    frame.render_widget(Clear, popup_area);
    let lines = help_lines();
    let block = Block::bordered()
@@ -728,23 +1025,31 @@ fn help_lines() -> Vec<Line<'static>> {
       ("  ?", "toggle this help overlay"),
       ("  R", "reconnect all hosts"),
       ("Overview", ""),
-      ("  j/k or Up/Down", "move selection"),
-      ("  g / G", "jump to first / last host"),
-      ("  PgUp / PgDn", "page through host list"),
-      ("  Enter", "open detail view"),
+      ("  j/k, Up/Down, scroll", "move selection"),
+      ("  g / G / PgUp / PgDn", "jump or page host list"),
+      (
+         "  Enter / click selected",
+         "open detail view (online hosts only)",
+      ),
       ("  s / S", "cycle sort column / reverse sort"),
       ("  /", "filter hosts by name or label"),
       ("  h", "toggle hidden hosts"),
-      ("  r", "reconnect selected host"),
+      ("  r", "retry selected host"),
       ("Detail", ""),
       ("  Esc / Backspace", "close inspector or return to overview"),
-      ("  [ ] or H L", "switch to prev / next host"),
-      ("  1 2 3 4", "toggle CPU / MEM / NET / PROC boxes"),
-      ("  j/k PgUp PgDn g G", "scroll process list"),
+      (
+         "  [ ] / H L / click arrows",
+         "switch prev / next reachable host",
+      ),
+      (
+         "  1 2 3 4 / click pills",
+         "toggle CPU / MEM / NET / PROC boxes",
+      ),
+      ("  j/k, scroll, g/G", "scroll process list"),
       ("  s / S", "cycle process sort / reverse"),
       ("  t", "toggle process tree mode"),
       ("  /", "filter processes"),
-      ("  Enter", "inspect process (fetch CWD)"),
+      ("  Enter / click selected", "inspect process (fetch CWD)"),
       ("  r", "reconnect current host"),
    ];
    entries
@@ -765,8 +1070,6 @@ fn help_lines() -> Vec<Line<'static>> {
       .collect()
 }
 
-/// Entrypoint for the TUI. Initializes the terminal, runs the event loop, and
-/// guarantees terminal restoration on every exit path.
 pub fn run(
    app_config: AppConfig,
    manager: &FleetManager,

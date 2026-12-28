@@ -8,6 +8,22 @@ pub type HostId = usize;
 
 pub const HISTORY_LEN: usize = 180;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TransportKind {
+   #[default]
+   Ssh,
+   Qsh,
+}
+
+impl fmt::Display for TransportKind {
+   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      match *self {
+         Self::Ssh => f.write_str("ssh"),
+         Self::Qsh => f.write_str("qsh"),
+      }
+   }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostSpec {
    pub name:      String,
@@ -17,6 +33,7 @@ pub struct HostSpec {
    pub arch_hint: Option<String>,
    pub hidden:    bool,
    pub is_local:  bool,
+   pub transport: TransportKind,
 }
 
 impl HostSpec {
@@ -489,6 +506,10 @@ pub enum HostEvent {
       pid:     u32,
       cwd:     Option<String>,
    },
+   Rtt {
+      host_id:    HostId,
+      rtt_micros: u32,
+   },
 }
 
 #[derive(Debug, Clone)]
@@ -578,8 +599,9 @@ impl ProcSortKey {
    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum DetailBox {
+   #[default]
    Cpu,
    Mem,
    Net,

@@ -33,33 +33,44 @@
               }
             else
               pkgs.rustPlatform;
+          mkSwarm =
+            {
+              buildFeatures ? [ ],
+            }:
+            rustPlatform.buildRustPackage {
+              pname = packageName;
+              src = ./.;
+              version = "0.1.0";
+              inherit buildFeatures;
+
+              cargoLock = {
+                lockFile = ./Cargo.lock;
+                outputHashes = {
+                  "quicsh-0.1.0" = "sha256-39SGXf4yIJvg7tcpnWUb07cyQNnUqtZSCXx+4en5nH8=";
+                };
+              };
+
+              nativeBuildInputs = optionals (hasWild pkgs.stdenv.hostPlatform) [
+                pkgs.clang
+                pkgs.wild
+              ];
+
+              env = lib.optionalAttrs (hasWild pkgs.stdenv.hostPlatform) {
+                RUSTFLAGS = "-Clinker=${pkgs.clang}/bin/${pkgs.clang.targetPrefix}clang -Clink-arg=--ld-path=wild";
+              };
+
+              meta = {
+                description = "Native multi-host system monitor over SSH";
+                homepage = "https://github.com/amaanq/swarm";
+                license = lib.licenses.mit;
+                maintainers = [ lib.maintainers.amaanq ];
+                mainProgram = packageName;
+              };
+            };
         in
         {
-          swarm = rustPlatform.buildRustPackage {
-            pname = packageName;
-            src = ./.;
-            version = "0.1.0";
-
-            cargoLock.lockFile = ./Cargo.lock;
-
-            nativeBuildInputs = optionals (hasWild pkgs.stdenv.hostPlatform) [
-              pkgs.clang
-              pkgs.wild
-            ];
-
-            env = lib.optionalAttrs (hasWild pkgs.stdenv.hostPlatform) {
-              RUSTFLAGS = "-Clinker=${pkgs.clang}/bin/${pkgs.clang.targetPrefix}clang -Clink-arg=--ld-path=wild";
-            };
-
-            meta = {
-              description = "Native multi-host system monitor over SSH";
-              homepage = "https://github.com/amaanq/swarm";
-              license = lib.licenses.mit;
-              maintainers = [ lib.maintainers.amaanq ];
-              mainProgram = packageName;
-            };
-          };
-
+          swarm = mkSwarm { };
+          swarm-quicsh = mkSwarm { buildFeatures = [ "quicsh" ]; };
           default = self.packages.${system}.swarm;
         }
       );

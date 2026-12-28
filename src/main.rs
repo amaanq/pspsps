@@ -7,6 +7,10 @@ use std::{
    process::ExitCode,
 };
 
+use crossterm::{
+   event::DisableMouseCapture,
+   execute,
+};
 use pound::Parse as _;
 use swarm::{
    config::{
@@ -36,6 +40,7 @@ fn run(cli: &Cli) -> Result<()> {
    let app_config = AppConfig::load(cli)?;
    let original_hook = panic::take_hook();
    panic::set_hook(Box::new(move |info| {
+      let _ = execute!(io::stdout(), DisableMouseCapture);
       ratatui::restore();
       original_hook(info);
    }));
