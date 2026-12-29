@@ -601,6 +601,7 @@ impl<'mgr> App<'mgr> {
    }
 
    fn handle_filter_key(&mut self, key: KeyEvent) {
+      let screen = self.screen;
       let Some(filter) = self.active_filter_mut() else {
          return;
       };
@@ -608,8 +609,11 @@ impl<'mgr> App<'mgr> {
          (KeyCode::Esc, _) => filter.active = false,
          (KeyCode::Enter, _) => {
             filter.active = false;
-            self.overview.table_state.select(Some(0));
-            self.fleet_procs.table_state.select(Some(0));
+            match screen {
+               Screen::Overview => self.overview.table_state.select(Some(0)),
+               Screen::FleetProcs => self.fleet_procs.table_state.select(Some(0)),
+               Screen::Detail => self.detail.table_state.select(Some(0)),
+            }
          },
          (KeyCode::Backspace, _) => {
             let _ = filter.text.pop();
@@ -1135,6 +1139,7 @@ impl<'mgr> App<'mgr> {
          })
       };
       let proc_rows = self.current_proc_rows();
+      clamp_table_selection(&mut self.detail.table_state, proc_rows.len());
       let mut view = DetailView {
          record:             &self.records[self.detail.host_id],
          prev_host:          neighbor(-1),

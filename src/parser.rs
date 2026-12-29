@@ -1044,7 +1044,8 @@ fn lookup_systemd_hwdb(vendor_id: &str, device_id: &str) -> Option<String> {
    if !output.status.success() {
       return None;
    }
-   String::from_utf8_lossy(&output.stdout)
+   String::from_utf8(output.stdout)
+      .ok()?
       .lines()
       .find_map(|line| line.strip_prefix("ID_MODEL_FROM_DATABASE="))
       .and_then(clean_pci_desc)

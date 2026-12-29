@@ -24,6 +24,7 @@ use crate::{
    types::{
       DEFAULT_INTERVAL_MS,
       HostSpec,
+      MAX_INTERVAL_MS,
       MIN_INTERVAL_MS,
       TransportKind,
    },
@@ -615,19 +616,24 @@ fn load_theme_file(path: &Path) -> Result<Theme> {
          .and_then(|rest| rest.strip_suffix(']'))
          .unwrap_or(key_trim);
       let val_trim = raw_val.trim();
-      let val = val_trim
-         .strip_prefix('"')
-         .and_then(|rest| rest.split('"').next())
-         .unwrap_or(val_trim);
+      let val = if val_trim.starts_with(['"', '\'']) {
+         let (parsed, rest) = parse_quoted_str(path, line_num, val_trim)?;
+         if !rest.trim().is_empty() {
+            return Err(cfg_err(path, line_num, "trailing characters after value"));
+         }
+         parsed
+      } else {
+         val_trim.to_owned()
+      };
       if val.is_empty() {
          continue;
       }
       if is_btop {
-         if let Some(color) = theme::parse_color(val) {
+         if let Some(color) = theme::parse_color(&val) {
             let _ = resolved.set_slot(key, color);
          }
       } else {
-         apply_theme_entry(&mut resolved, path, line_num, key, val)?;
+         apply_theme_entry(&mut resolved, path, line_num, key, &val)?;
       }
    }
    Ok(resolved)
@@ -655,10 +661,10 @@ fn apply_theme_entry(
 
 fn resolve_interval(cli: &Cli, file_config: Option<&FileConfig>) -> Result<Duration> {
    if let Some(ms) = cli.interval_ms {
-      if ms < MIN_INTERVAL_MS {
+      if !(MIN_INTERVAL_MS..=MAX_INTERVAL_MS).contains(&ms) {
          return Err(Error::CliValue {
             flag:   "--interval-ms",
-            detail: format!("must be at least {MIN_INTERVAL_MS} ms, got {ms}"),
+            detail: format!("must be between {MIN_INTERVAL_MS} and {MAX_INTERVAL_MS} ms, got {ms}"),
          });
       }
       return Ok(Duration::from_millis(ms));
@@ -666,12 +672,12 @@ fn resolve_interval(cli: &Cli, file_config: Option<&FileConfig>) -> Result<Durat
    if let Some(cfg) = file_config
       && let Some(ref spanned) = cfg.interval_ms
    {
-      if spanned.value < MIN_INTERVAL_MS {
+      if !(MIN_INTERVAL_MS..=MAX_INTERVAL_MS).contains(&spanned.value) {
          return Err(cfg_err(
             &cfg.path,
             spanned.line,
             format!(
-               "interval_ms must be at least {MIN_INTERVAL_MS} ms, got {}",
+               "interval_ms must be between {MIN_INTERVAL_MS} and {MAX_INTERVAL_MS} ms, got {}",
                spanned.value
             ),
          ));

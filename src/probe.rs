@@ -163,9 +163,11 @@ pub fn collect_local_hello() -> Result<HostInfo> {
          cause,
       }
    })?;
-   let hostname_text = String::from_utf8_lossy(&hostname_output.stdout).into_owned();
    let hostname = if hostname_output.status.success() {
-      non_empty_trimmed(&hostname_text).unwrap_or_else(|| String::from("localhost"))
+      String::from_utf8(hostname_output.stdout)
+         .ok()
+         .and_then(|text| non_empty_trimmed(&text))
+         .unwrap_or_else(|| String::from("localhost"))
    } else {
       String::from("localhost")
    };
@@ -298,7 +300,7 @@ pub fn collect_local_frame(
          command_output("df", &["-kP"]).map_or_else(Vec::new, |text| parse_df_mounts(&text));
    }
    if should_refresh(seq, interval_ms, 500) {
-      cache.procs = command_output("ps", &[
+      cache.procs = command_output_lossy("ps", &[
          "-axo",
          "pid=,ppid=,user=,state=,pcpu=,rss=,vsz=,etime=,args=",
       ])
@@ -329,9 +331,8 @@ pub fn collect_local_frame(
 #[cfg(target_os = "linux")]
 #[must_use]
 pub fn collect_local_proc_cwd(pid: u32) -> Option<String> {
-   read_link(format!("/proc/{pid}/cwd"))
-      .ok()
-      .map(|path| path.to_string_lossy().into_owned())
+   let path = read_link(format!("/proc/{pid}/cwd")).ok()?;
+   path.into_os_string().into_string().ok()
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -345,7 +346,7 @@ pub fn collect_local_proc_cwd(pid: u32) -> Option<String> {
    if !output.status.success() {
       return None;
    }
-   let text = String::from_utf8_lossy(&output.stdout);
+   let text = String::from_utf8(output.stdout).ok()?;
    text
       .lines()
       .find_map(|line| line.strip_prefix('n'))
@@ -367,6 +368,17 @@ fn read_required(path: &str, action: &'static str) -> Result<String> {
 }
 
 fn command_output(program: &str, args: &[&str]) -> Option<String> {
+   let output = Command::new(program)
+      .args(args.iter().copied())
+      .output()
+      .ok()?;
+   if !output.status.success() {
+      return None;
+   }
+   String::from_utf8(output.stdout).ok()
+}
+
+fn command_output_lossy(program: &str, args: &[&str]) -> Option<String> {
    let output = Command::new(program)
       .args(args.iter().copied())
       .output()
@@ -442,9 +454,10 @@ fn collect_linux_sensors() -> Vec<RawSensor> {
             continue;
          };
          for input in inputs.flatten() {
-            let input_name = input.file_name().to_string_lossy().into_owned();
-            let Some(stem) = input_name
-               .strip_suffix("_input")
+            let raw_name = input.file_name();
+            let Some(stem) = raw_name
+               .to_str()
+               .and_then(|name| name.strip_suffix("_input"))
                .filter(|name| name.starts_with("temp"))
             else {
                continue;
@@ -476,13 +489,16 @@ fn collect_linux_sensors() -> Vec<RawSensor> {
          else {
             continue;
          };
-         let file_name = entry.file_name().to_string_lossy().into_owned();
+         let raw_name = entry.file_name();
+         let Some(file_name) = raw_name.to_str() else {
+            continue;
+         };
          sensors.push(RawSensor {
             chip: read_non_empty(&zone_path.join("type"))
                .unwrap_or_else(|| String::from("thermal")),
             label: file_name
                .strip_prefix("thermal_")
-               .unwrap_or(&file_name)
+               .unwrap_or(file_name)
                .to_owned(),
             temp_milli,
          });
@@ -498,7 +514,10 @@ fn collect_linux_gpus() -> Vec<RawGpu> {
    if let Ok(entries) = read_dir("/sys/class/drm") {
       for entry in entries.flatten() {
          let card_path = entry.path();
-         let card_name = entry.file_name().to_string_lossy().into_owned();
+         let raw_name = entry.file_name();
+         let Some(card_name) = raw_name.to_str() else {
+            continue;
+         };
          let Some(index) = card_name
             .strip_prefix("card")
             .filter(|rest| !rest.contains('-'))
@@ -519,7 +538,7 @@ fn collect_linux_gpus() -> Vec<RawGpu> {
          gpus.push(if suspended {
             RawGpu {
                index,
-               name: card_name,
+               name: card_name.to_owned(),
                vendor,
                power_state: GpuPowerState::Suspended,
                busy_tenths: None,
@@ -529,7 +548,7 @@ fn collect_linux_gpus() -> Vec<RawGpu> {
                power_milliwatts: None,
             }
          } else {
-            read_active_gpu(&card_path, card_name, index, vendor)
+            read_active_gpu(&card_path, card_name.to_owned(), index, vendor)
          });
       }
    }
@@ -699,8 +718,8 @@ fn insert_disk_meta(
 fn collect_linux_procs() -> Vec<RawProc> {
    const PS_FORMAT: &str = "pid=,ppid=,user:16=,stat=,nlwp=,pcpu=,rss=,vsz=,etime=,args=";
    const PS_FORMAT_FALLBACK: &str = "pid=,ppid=,user:16=,stat=,pcpu=,rss=,vsz=,etime=,args=";
-   let output = command_output("ps", &["-eo", PS_FORMAT])
-      .or_else(|| command_output("ps", &["-eo", PS_FORMAT_FALLBACK]));
+   let output = command_output_lossy("ps", &["-eo", PS_FORMAT])
+      .or_else(|| command_output_lossy("ps", &["-eo", PS_FORMAT_FALLBACK]));
    output.map_or_else(Vec::new, |text| {
       text.lines().filter_map(parse_ps_line).collect()
    })
