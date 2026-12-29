@@ -188,11 +188,7 @@ pub fn render_fleet_procs(frame: &mut Frame, area: Rect, view: &mut FleetProcVie
 
 fn fleet_proc_table_block(area: Rect, view: &mut FleetProcView<'_>) -> Block<'static> {
    let palette = view.theme;
-   let arrow = if view.reversed {
-      "\u{25b2}"
-   } else {
-      "\u{25bc}"
-   };
+   let arrow = view.sort_key.sort_arrow(view.reversed);
    let filter_on = view.filter_active || !view.filter_text.is_empty();
    let filter_label = if filter_on {
       format!("[/{}]", view.filter_text)

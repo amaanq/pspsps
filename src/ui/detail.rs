@@ -980,11 +980,7 @@ fn render_proc_box(frame: &mut Frame, area: Rect, view: &mut DetailView<'_>) {
       return;
    };
 
-   let arrow = if view.proc_reversed {
-      "\u{25b2}"
-   } else {
-      "\u{25bc}"
-   };
+   let arrow = view.proc_sort_key.sort_arrow(view.proc_reversed);
    let filter_on = view.proc_filter_active || !view.proc_filter.is_empty();
    let filter_label = if filter_on {
       format!("[/{}]", view.proc_filter)

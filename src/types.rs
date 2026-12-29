@@ -572,7 +572,7 @@ pub enum HostSortKey {
 }
 
 macro_rules! impl_sort_key {
-   ($ty:ident, [$(($variant:ident, $label:literal)),+ $(,)?]) => {
+   ($ty:ident, [$(($variant:ident, $label:literal, $default_desc:literal)),+ $(,)?]) => {
       impl $ty {
          const ORDER: &'static [Self] = &[$(Self::$variant),+];
 
@@ -611,19 +611,35 @@ macro_rules! impl_sort_key {
                $(Self::$variant => $label,)+
             }
          }
+
+         #[must_use]
+         pub const fn default_descending(self) -> bool {
+            match self {
+               $(Self::$variant => $default_desc,)+
+            }
+         }
+
+         #[must_use]
+         pub const fn sort_arrow(self, reversed: bool) -> &'static str {
+            if self.default_descending() ^ reversed {
+               "\u{25bc}"
+            } else {
+               "\u{25b2}"
+            }
+         }
       }
    };
 }
 
 impl_sort_key!(HostSortKey, [
-   (Name, "name"),
-   (Cpu, "cpu"),
-   (Memory, "mem"),
-   (Load, "load"),
-   (Net, "net"),
-   (Disk, "disk"),
-   (Temp, "temp"),
-   (Status, "status"),
+   (Name, "name", false),
+   (Cpu, "cpu", true),
+   (Memory, "mem", true),
+   (Load, "load", true),
+   (Net, "net", true),
+   (Disk, "disk", true),
+   (Temp, "temp", true),
+   (Status, "status", false),
 ]);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -638,12 +654,12 @@ pub enum ProcSortKey {
 }
 
 impl_sort_key!(ProcSortKey, [
-   (Cpu, "cpu"),
-   (Memory, "mem"),
-   (Pid, "pid"),
-   (User, "user"),
-   (Name, "name"),
-   (Threads, "thr"),
+   (Cpu, "cpu", true),
+   (Memory, "mem", true),
+   (Pid, "pid", false),
+   (User, "user", false),
+   (Name, "name", false),
+   (Threads, "thr", true),
 ]);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

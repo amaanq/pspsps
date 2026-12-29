@@ -86,6 +86,14 @@ impl SortOrder {
          Self::Descending => Self::Ascending,
       }
    }
+
+   #[must_use]
+   pub const fn arrow(self) -> &'static str {
+      match self {
+         Self::Ascending => "\u{25b2}",
+         Self::Descending => "\u{25bc}",
+      }
+   }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -312,10 +320,7 @@ fn build_host_table_block(
    if view.hidden_count > 0 {
       parts.push(format!("+{} hidden", view.hidden_count));
    }
-   let sort_arrow = match view.sort_order {
-      SortOrder::Descending => "\u{25bc}",
-      SortOrder::Ascending => "\u{25b2}",
-   };
+   let sort_arrow = view.sort_order.arrow();
    rounded_block(palette.border_mem)
       .title(Line::from(vec![
          bold_span(" hosts ", palette.border_mem),

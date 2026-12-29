@@ -705,9 +705,13 @@ impl<'mgr> App<'mgr> {
                self.try_open_detail(host_id);
             }
          },
-         (KeyCode::Left, _) => self.overview.sort_key = self.overview.sort_key.prev(),
+         (KeyCode::Left, _) => {
+            self.overview.sort_key = self.overview.sort_key.prev();
+            self.overview.sort_order = default_host_sort_order(self.overview.sort_key);
+         },
          (KeyCode::Right | KeyCode::Char('s'), _) => {
             self.overview.sort_key = self.overview.sort_key.next();
+            self.overview.sort_order = default_host_sort_order(self.overview.sort_key);
          },
          (KeyCode::Char('S'), _) => self.overview.sort_order = self.overview.sort_order.flipped(),
          (KeyCode::Char('/' | 'f'), _) => self.overview.filter.active = true,
@@ -1060,15 +1064,9 @@ impl<'mgr> App<'mgr> {
       let (sort_key, sort_order) = (self.overview.sort_key, self.overview.sort_order);
       indices.sort_by(|&left, &right| {
          let (left_rec, right_rec) = (&self.records[left], &self.records[right]);
-         host_group_rank(left_rec)
-            .cmp(&host_group_rank(right_rec))
-            .then_with(|| {
-               let ord = compare_hosts(left_rec, right_rec, sort_key);
-               match sort_order {
-                  SortOrder::Ascending => ord,
-                  SortOrder::Descending => ord.reverse(),
-               }
-            })
+         host_group_rank(left_rec, sort_key)
+            .cmp(&host_group_rank(right_rec, sort_key))
+            .then_with(|| compare_hosts(left_rec, right_rec, sort_key, sort_order))
       });
       indices
    }
@@ -1236,12 +1234,15 @@ fn spawn_interactive_shell(
    Command::new("ssh").args(ssh_args).arg(target).status()
 }
 
-const fn host_group_rank(record: &HostRecord) -> u8 {
-   if record.spec.is_local && record.is_reachable() {
+const fn host_group_rank(record: &HostRecord, sort_key: HostSortKey) -> u8 {
+   if record.pinned && record.is_reachable() {
       0
-   } else if record.pinned && record.is_reachable() {
+   } else if record.spec.is_local
+      && record.is_reachable()
+      && matches!(sort_key, HostSortKey::Name | HostSortKey::Status)
+   {
       1
-   } else if record.is_reachable() {
+   } else if matches!(sort_key, HostSortKey::Status) || record.is_reachable() {
       2
    } else if matches!(record.state, ConnectionState::Connecting) {
       3
@@ -1290,18 +1291,58 @@ const fn mouse_scroll_delta(kind: MouseEventKind) -> Option<isize> {
    }
 }
 
-fn compare_hosts(left: &HostRecord, right: &HostRecord, sort_key: HostSortKey) -> Ordering {
+const fn default_host_sort_order(sort_key: HostSortKey) -> SortOrder {
+   if sort_key.default_descending() {
+      SortOrder::Descending
+   } else {
+      SortOrder::Ascending
+   }
+}
+
+fn compare_hosts(
+   left: &HostRecord,
+   right: &HostRecord,
+   sort_key: HostSortKey,
+   sort_order: SortOrder,
+) -> Ordering {
+   let descending = sort_order == SortOrder::Descending;
    let order = match sort_key {
-      HostSortKey::Name => left.spec.name.cmp(&right.spec.name),
-      HostSortKey::Status => left.state.sort_rank().cmp(&right.state.sort_rank()),
-      HostSortKey::Temp => host_temp(right).cmp(&host_temp(left)),
-      HostSortKey::Cpu
-      | HostSortKey::Memory
-      | HostSortKey::Load
-      | HostSortKey::Net
-      | HostSortKey::Disk => host_metric(right, sort_key).cmp(&host_metric(left, sort_key)),
+      HostSortKey::Name => {
+         let ord = left.spec.name.cmp(&right.spec.name);
+         if descending { ord.reverse() } else { ord }
+      },
+      HostSortKey::Status => {
+         let ord = left.state.sort_rank().cmp(&right.state.sort_rank());
+         if descending { ord.reverse() } else { ord }
+      },
+      HostSortKey::Temp => {
+         match (host_temp(left), host_temp(right)) {
+            (Some(l_temp), Some(r_temp)) => {
+               let ord = l_temp.cmp(&r_temp);
+               if descending { ord.reverse() } else { ord }
+            },
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+         }
+      },
+      HostSortKey::Memory => {
+         let ord = host_mem_key(left).cmp(&host_mem_key(right));
+         if descending { ord.reverse() } else { ord }
+      },
+      HostSortKey::Cpu | HostSortKey::Load | HostSortKey::Net | HostSortKey::Disk => {
+         let ord = host_metric(left, sort_key).cmp(&host_metric(right, sort_key));
+         if descending { ord.reverse() } else { ord }
+      },
    };
    order.then_with(|| left.spec.name.cmp(&right.spec.name))
+}
+
+fn host_mem_key(record: &HostRecord) -> (u16, u64) {
+   record
+      .metrics
+      .snapshot()
+      .map_or((0, 0), |snap| (snap.mem.used_tenths, snap.mem.used_bytes))
 }
 
 fn host_metric(record: &HostRecord, sort_key: HostSortKey) -> u64 {
@@ -1310,20 +1351,15 @@ fn host_metric(record: &HostRecord, sort_key: HostSortKey) -> u64 {
    };
    match sort_key {
       HostSortKey::Cpu => u64::from(snap.cpu_total.total_tenths),
-      HostSortKey::Memory => u64::from(snap.mem.used_tenths),
       HostSortKey::Load => u64::from(snap.load.one_hundredths),
       HostSortKey::Net => snap.net_total_rx_bps + snap.net_total_tx_bps,
       HostSortKey::Disk => snap.disk_total_read_bps + snap.disk_total_write_bps,
-      HostSortKey::Name | HostSortKey::Status | HostSortKey::Temp => 0,
+      HostSortKey::Name | HostSortKey::Status | HostSortKey::Memory | HostSortKey::Temp => 0,
    }
 }
 
-fn host_temp(record: &HostRecord) -> i32 {
-   record
-      .metrics
-      .snapshot()
-      .and_then(|snap| snap.cpu_temp_milli)
-      .unwrap_or(i32::MIN)
+fn host_temp(record: &HostRecord) -> Option<i32> {
+   record.metrics.snapshot()?.cpu_temp_milli
 }
 
 fn render_help_overlay(frame: &mut Frame, area: Rect, palette: &Theme) {
