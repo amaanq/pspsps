@@ -49,11 +49,13 @@ use crate::{
    probe,
    types::{
       ConnectionState,
+      DEFAULT_INTERVAL_MS,
       HostCommand,
       HostEvent,
       HostEventKind,
       HostId,
       HostSpec,
+      MIN_INTERVAL_MS,
       OsKind,
       ReconnectInfo,
       TransportKind,
@@ -61,7 +63,13 @@ use crate::{
 };
 
 const STDERR_CAP: usize = 512;
-const POLL_INTERVAL_MS: u64 = 15;
+const POLL_INTERVAL: Duration = Duration::from_millis(15);
+#[cfg(feature = "quicsh")]
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+#[cfg(feature = "quicsh")]
+const CWD_TIMEOUT: Duration = Duration::from_secs(3);
+const MIN_STALE_AFTER: Duration = Duration::from_secs(3);
+const MAX_BACKOFF_SECS: u64 = 30;
 const MAX_RECONNECT_ATTEMPTS: u32 = 3;
 
 enum StreamEvent {
@@ -374,7 +382,9 @@ fn run_local_host(
    let mut cache = probe::LocalProbeCache::default();
    'outer: loop {
       emit_state(event_tx, host_id, ConnectionState::Connecting);
-      let interval_ms = u64::try_from(interval.as_millis()).unwrap_or(1000).max(100);
+      let interval_ms = u64::try_from(interval.as_millis())
+         .unwrap_or(DEFAULT_INTERVAL_MS)
+         .max(MIN_INTERVAL_MS);
       let online = match probe::collect_local_hello() {
          Ok(info) => {
             emit(event_tx, host_id, HostEventKind::Hello(info));
@@ -410,7 +420,9 @@ fn run_local_host(
             },
             Err(RecvTimeoutError::Timeout) => {
                seq = seq.wrapping_add(1);
-               let ms = u64::try_from(interval.as_millis()).unwrap_or(1000).max(100);
+               let ms = u64::try_from(interval.as_millis())
+                  .unwrap_or(DEFAULT_INTERVAL_MS)
+                  .max(MIN_INTERVAL_MS);
                if let Ok(frame) = probe::collect_local_frame(seq, ms, &mut cache) {
                   emit(event_tx, host_id, HostEventKind::Frame(Box::new(frame)));
                }
@@ -428,8 +440,7 @@ fn run_remote_host(
    interval: Duration,
 ) {
    let mut interval_ms = u64::try_from(interval.as_millis()).unwrap_or(u64::MAX);
-   let mut stale_after = interval.saturating_mul(3).max(Duration::from_secs(3));
-   let poll = Duration::from_millis(POLL_INTERVAL_MS);
+   let mut stale_after = interval.saturating_mul(3).max(MIN_STALE_AFTER);
    let mut worker = RemoteWorker::new(host_id, spec, event_tx);
    worker.emit_state(ConnectionState::Connecting);
 
@@ -443,7 +454,7 @@ fn run_remote_host(
          cmd_rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
       } else {
          let timeout = if worker.handle.is_some() {
-            poll
+            POLL_INTERVAL
          } else {
             worker.next_spawn_at.saturating_duration_since(now)
          };
@@ -458,7 +469,7 @@ fn run_remote_host(
          Ok(HostCommand::Reconnect) => worker.reset_for_reconnect(spec.transport),
          Ok(HostCommand::SetInterval(next)) => {
             interval_ms = u64::try_from(next.as_millis()).unwrap_or(u64::MAX);
-            stale_after = next.saturating_mul(3).max(Duration::from_secs(3));
+            stale_after = next.saturating_mul(3).max(MIN_STALE_AFTER);
             if worker.handle.is_some() {
                worker.reset_for_reconnect(worker.active_transport);
             }
@@ -547,7 +558,7 @@ fn spawn_quicsh_session(
    interval_ms: u64,
    stderr_buf: Arc<Mutex<String>>,
 ) -> Result<(RemoteHandle, Receiver<StreamEvent>), String> {
-   let options = QuicConnectOptions::new(spec.ssh_target()).connect_timeout(Duration::from_secs(3));
+   let options = QuicConnectOptions::new(spec.ssh_target()).connect_timeout(CONNECT_TIMEOUT);
    let client = QuicClient::connect(&options).map_err(|err| format!("quicsh: {err}"))?;
    let stream = client
       .exec("sh -s")
@@ -653,7 +664,7 @@ fn spawn_quicsh_cwd_worker(
       return;
    }
    thread::spawn(move || {
-      let deadline = Instant::now() + Duration::from_secs(3);
+      let deadline = Instant::now() + CWD_TIMEOUT;
       let mut out = Vec::new();
       loop {
          let remaining = deadline.saturating_duration_since(Instant::now());
@@ -820,5 +831,9 @@ fn reap_child(child: &mut Child) -> Option<ExitStatus> {
 const fn backoff_delay(attempt: u32) -> Duration {
    let shift = attempt.saturating_sub(1);
    let secs = 1_u64 << if shift > 5 { 5 } else { shift };
-   Duration::from_secs(if secs > 30 { 30 } else { secs })
+   Duration::from_secs(if secs > MAX_BACKOFF_SECS {
+      MAX_BACKOFF_SECS
+   } else {
+      secs
+   })
 }

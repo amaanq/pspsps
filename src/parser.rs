@@ -16,7 +16,6 @@ use crate::types::{
    GpuPowerState,
    GpuVendor,
    HostInfo,
-   OsKind,
    RawCpuSample,
    RawCpuTicks,
    RawDiskDev,
@@ -66,7 +65,26 @@ enum Section {
    DarwinDisk,
 }
 
-pub type DiskMeta = (Option<String>, Option<String>);
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiskMeta {
+   pub label: Option<String>,
+   pub model: Option<String>,
+}
+
+impl DiskMeta {
+   pub fn merge(&mut self, label: Option<&str>, model: Option<&str>) {
+      if self.label.is_none()
+         && let Some(lbl) = label
+      {
+         self.label = Some(lbl.to_owned());
+      }
+      if self.model.is_none()
+         && let Some(mdl) = model
+      {
+         self.model = Some(mdl.to_owned());
+      }
+   }
+}
 
 #[derive(Default)]
 struct FrameParts {
@@ -154,7 +172,11 @@ impl FrameDecoder {
          .filter_map(|field| field.split_once('='))
       {
          match key {
-            "os" if value == "darwin" => self.hello.os = OsKind::Darwin,
+            "os" => {
+               if let Ok(os_kind) = value.parse() {
+                  self.hello.os = os_kind;
+               }
+            },
             "arch" => value.clone_into(&mut self.hello.arch),
             "host" => value.clone_into(&mut self.hello.hostname),
             "cpus" => {
@@ -685,17 +707,7 @@ pub fn merge_disk_meta<Hasher>(
 ) where
    Hasher: BuildHasher,
 {
-   let entry = meta.entry(dev.to_owned()).or_insert((None, None));
-   if entry.0.is_none()
-      && let Some(lbl) = label
-   {
-      entry.0 = Some(lbl.to_owned());
-   }
-   if entry.1.is_none()
-      && let Some(mdl) = model
-   {
-      entry.1 = Some(mdl.to_owned());
-   }
+   meta.entry(dev.to_owned()).or_default().merge(label, model);
 }
 
 pub fn apply_disk_labels<Hasher>(disks: &mut [RawDiskDev], meta: &HashMap<String, DiskMeta, Hasher>)
@@ -703,9 +715,9 @@ where
    Hasher: BuildHasher,
 {
    for disk in disks {
-      if let Some(&(ref label, ref model)) = meta.get(&disk.name) {
-         disk.label.clone_from(label);
-         disk.model.clone_from(model);
+      if let Some(entry) = meta.get(&disk.name) {
+         disk.label.clone_from(&entry.label);
+         disk.model.clone_from(&entry.model);
       }
    }
 }
@@ -893,13 +905,7 @@ fn parse_gpu_section(text: &str) -> Vec<RawGpu> {
          if fields.len() != 9 {
             return None;
          }
-         let vendor = match fields[1] {
-            "amd" => GpuVendor::Amd,
-            "nvidia" => GpuVendor::Nvidia,
-            "intel" => GpuVendor::Intel,
-            "apple" => GpuVendor::Apple,
-            _ => GpuVendor::Other,
-         };
+         let vendor = fields[1].parse().unwrap_or(GpuVendor::Other);
          let opt = |idx: usize| (fields[idx] != "-").then_some(fields[idx]);
          Some(RawGpu {
             index: fields[0].parse().ok()?,
@@ -937,7 +943,8 @@ fn resolve_gpu_name(raw_name: &str, vendor: GpuVendor) -> String {
    raw_name.to_owned()
 }
 
-fn strip_hex_prefix(raw: &str) -> &str {
+#[must_use]
+pub fn strip_hex_prefix(raw: &str) -> &str {
    let trimmed = raw.trim();
    trimmed
       .strip_prefix("0x")

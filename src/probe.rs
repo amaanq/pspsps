@@ -39,6 +39,7 @@ use crate::{
    },
    types::{
       HostInfo,
+      MIN_INTERVAL_MS,
       OsKind,
       RawFrame,
       RawGpu,
@@ -61,6 +62,7 @@ use crate::{
       parse_proc_meminfo,
       parse_proc_net_dev,
       parse_proc_stat,
+      strip_hex_prefix,
    },
    types::{
       GpuPowerState,
@@ -79,16 +81,19 @@ pub struct LocalProbeCache {
 }
 
 const fn should_refresh(seq: u64, interval_ms: u64, period_ms: u64) -> bool {
-   let every = period_ms.div_ceil(if interval_ms == 0 { 100 } else { interval_ms });
+   let every = period_ms.div_ceil(if interval_ms == 0 {
+      MIN_INTERVAL_MS
+   } else {
+      interval_ms
+   });
    let step = if every == 0 { 1 } else { every };
    seq <= 1 || seq.is_multiple_of(step)
 }
 
 #[must_use]
 pub fn bootstrap_script(interval_ms: u64) -> String {
-   let clamped = interval_ms.max(100);
-   let (sleep_seconds, fallback_seconds) = sleep_arguments(clamped);
-   let sleep_command = format!("sleep {sleep_seconds} 2>/dev/null || sleep {fallback_seconds}");
+   let clamped = interval_ms.max(MIN_INTERVAL_MS);
+   let sleep_command = format_sleep_command(clamped);
    let proc_every = 500_u64.div_ceil(clamped).max(1);
    let med_every = 1000_u64.div_ceil(clamped).max(1);
    let slow_every = 2000_u64.div_ceil(clamped).max(1);
@@ -348,13 +353,12 @@ pub fn collect_local_proc_cwd(pid: u32) -> Option<String> {
       .map(String::from)
 }
 
-fn sleep_arguments(interval_ms: u64) -> (String, u64) {
-   let clamped_ms = interval_ms.max(100);
+fn format_sleep_command(interval_ms: u64) -> String {
+   let clamped_ms = interval_ms.max(MIN_INTERVAL_MS);
    let whole_seconds = clamped_ms.div_euclid(1000);
    let fractional_ms = clamped_ms.rem_euclid(1000);
-   let decimal = format!("{whole_seconds}.{fractional_ms:03}");
    let fallback = whole_seconds.max(1);
-   (decimal, fallback)
+   format!("sleep {whole_seconds}.{fractional_ms:03} 2>/dev/null || sleep {fallback}")
 }
 
 #[cfg(target_os = "linux")]
@@ -502,15 +506,9 @@ fn collect_linux_gpus() -> Vec<RawGpu> {
          else {
             continue;
          };
-         let vendor = match read_to_string(card_path.join("device/vendor"))
-            .unwrap_or_default()
-            .trim()
-         {
-            "0x1002" => GpuVendor::Amd,
-            "0x8086" => GpuVendor::Intel,
-            "0x10de" => GpuVendor::Nvidia,
-            _ => GpuVendor::Other,
-         };
+         let vendor = GpuVendor::from_pci_hex(
+            &read_to_string(card_path.join("device/vendor")).unwrap_or_default(),
+         );
          if (vendor == GpuVendor::Other && !card_path.join("device/gpu_busy_percent").is_file())
             || (vendor == GpuVendor::Nvidia && have_nvidia_smi)
          {
@@ -556,11 +554,7 @@ fn read_active_gpu(card_path: &Path, card_name: String, index: u32, vendor: GpuV
          let vendor_id = read_non_empty(&card_path.join("device/vendor"))?;
          let device_id = read_non_empty(&card_path.join("device/device"))?;
          lookup_pci_device_name(&vendor_id, &device_id).or_else(|| {
-            let trimmed = device_id.trim();
-            let short = trimmed
-               .strip_prefix("0x")
-               .or_else(|| trimmed.strip_prefix("0X"))
-               .unwrap_or(trimmed);
+            let short = strip_hex_prefix(&device_id);
             (!short.is_empty()).then(|| format!("{vendor} {short}"))
          })
       })

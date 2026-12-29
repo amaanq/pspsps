@@ -239,20 +239,26 @@ fn render_summary_bar(frame: &mut Frame, area: Rect, view: &mut OverviewView<'_>
       ));
    }
 
-   let (right_spans, dec_rect, inc_rect) = summary_right_spans(&summary, area, view);
-   view.hitbox.interval_dec = dec_rect;
-   view.hitbox.interval_inc = inc_rect;
+   let right = summary_right_spans(&summary, area, view);
+   view.hitbox.interval_dec = right.dec;
+   view.hitbox.interval_inc = right.inc;
    let block = rounded_block(palette.border_fleet)
       .title(Line::from(bold_span(" fleet ", palette.border_fleet)))
-      .title_top(Line::from(right_spans).alignment(Alignment::Right));
+      .title_top(Line::from(right.spans).alignment(Alignment::Right));
    frame.render_widget(Paragraph::new(Line::from(left)).block(block), area);
+}
+
+struct SummaryRight {
+   spans: Vec<Span<'static>>,
+   dec:   Rect,
+   inc:   Rect,
 }
 
 fn summary_right_spans(
    summary: &FleetSummary,
    area: Rect,
    view: &OverviewView<'_>,
-) -> (Vec<Span<'static>>, Rect, Rect) {
+) -> SummaryRight {
    let palette = view.theme;
    let mut spans = Vec::new();
    if summary.qsh_count > 0 {
@@ -277,10 +283,13 @@ fn summary_right_spans(
    }
    let ms_len = u16::try_from(format!(" {}ms ", view.poll_interval_ms).len()).unwrap_or(0);
    let start_x = area.x.saturating_add(area.width).saturating_sub(8 + ms_len);
-   let (pill_spans, dec, inc) =
-      interval_pill_spans(view.poll_interval_ms, start_x, area.y, " ", palette);
-   spans.extend(pill_spans);
-   (spans, dec, inc)
+   let pills = interval_pill_spans(view.poll_interval_ms, start_x, area.y, " ", palette);
+   spans.extend(pills.spans);
+   SummaryRight {
+      spans,
+      dec: pills.dec,
+      inc: pills.inc,
+   }
 }
 
 fn build_host_table_block(

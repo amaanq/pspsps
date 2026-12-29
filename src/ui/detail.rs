@@ -27,6 +27,7 @@ use ratatui::{
 
 use crate::{
    types::{
+      CachedCwd,
       DetailBox,
       DetailBoxes,
       DiskIoRate,
@@ -234,12 +235,11 @@ fn render_top_toggles(
    let mut spans = Vec::with_capacity(toggles.len() + 3);
    let mut toggle_x = area.x;
    if show_interval {
-      let (pill_spans, dec, inc) =
-         interval_pill_spans(view.poll_interval_ms, toggle_x, area.y, "  ", palette);
-      view.hitboxes.interval_dec = dec;
-      view.hitboxes.interval_inc = inc;
-      toggle_x = inc.x.saturating_add(5);
-      spans.extend(pill_spans);
+      let pills = interval_pill_spans(view.poll_interval_ms, toggle_x, area.y, "  ", palette);
+      view.hitboxes.interval_dec = pills.dec;
+      view.hitboxes.interval_inc = pills.inc;
+      toggle_x = pills.inc.x.saturating_add(5);
+      spans.extend(pills.spans);
    }
    for (idx, (boxed, key, label, accent)) in toggles.into_iter().enumerate() {
       let pill = format!("[{key}]{label} ");
@@ -613,6 +613,12 @@ fn render_cpu_core_grid<const CAP: usize>(
    frame.render_widget(Paragraph::new(lines), area);
 }
 
+struct ClusterLayout {
+   group_size: usize,
+   columns:    usize,
+   cell_width: usize,
+}
+
 fn render_cpu_core_clusters(
    frame: &mut Frame,
    area: Rect,
@@ -625,11 +631,20 @@ fn render_cpu_core_clusters(
    let min_cell_w = label_w + 9;
    let chosen = [2_usize, 4, 8, 16, 32].into_iter().find_map(|group_size| {
       let groups = cores.len().div_ceil(group_size);
-      let cols = groups.div_ceil(avail_rows).max(2);
-      let cell_w = avail_width.saturating_sub(1) / cols;
-      (cell_w >= min_cell_w && groups <= cols * avail_rows).then_some((group_size, cols, cell_w))
+      let columns = groups.div_ceil(avail_rows).max(2);
+      let cell_width = avail_width.saturating_sub(1) / columns;
+      (cell_width >= min_cell_w && groups <= columns * avail_rows).then_some(ClusterLayout {
+         group_size,
+         columns,
+         cell_width,
+      })
    });
-   let Some((group_size, columns, cell_width)) = chosen else {
+   let Some(ClusterLayout {
+      group_size,
+      columns,
+      cell_width,
+   }) = chosen
+   else {
       let avg_tenths = average_u16(cores);
       let max_tenths = cores.iter().copied().max().unwrap_or(0);
       let summary = Line::from(vec![
@@ -855,7 +870,13 @@ fn render_mem_box(frame: &mut Frame, area: Rect, view: &DetailView<'_>) {
    }
 }
 
-type MemRowTuple = (String, u64, u16, MeterPalette, Vec<u16>);
+struct MemRow {
+   label:   String,
+   bytes:   u64,
+   tenths:  u16,
+   palette: MeterPalette,
+   history: Vec<u16>,
+}
 
 fn render_mem_left(
    frame: &mut Frame,
@@ -869,44 +890,44 @@ fn render_mem_left(
    let hist = record.metrics.history();
    let cached_total = mem.cached_bytes.saturating_add(mem.buffers_bytes);
 
-   let mut rows: Vec<MemRowTuple> = vec![
-      (
-         String::from("Used:"),
-         mem.used_bytes,
-         mem.used_tenths,
-         MeterPalette::MemUsed,
-         hist.mem_tenths.to_vec(),
-      ),
-      (
-         String::from("Avail:"),
-         mem.available_bytes,
-         ratio_tenths(mem.available_bytes, mem.total_bytes),
-         MeterPalette::MemAvail,
-         hist.mem_avail_tenths.to_vec(),
-      ),
-      (
-         String::from("Cache:"),
-         cached_total,
-         ratio_tenths(cached_total, mem.total_bytes),
-         MeterPalette::MemCached,
-         hist.mem_cached_tenths.to_vec(),
-      ),
-      (
-         String::from("Free:"),
-         mem.free_bytes,
-         ratio_tenths(mem.free_bytes, mem.total_bytes),
-         MeterPalette::MemFree,
-         hist.mem_free_tenths.to_vec(),
-      ),
+   let mut rows = vec![
+      MemRow {
+         label:   String::from("Used:"),
+         bytes:   mem.used_bytes,
+         tenths:  mem.used_tenths,
+         palette: MeterPalette::MemUsed,
+         history: hist.mem_tenths.to_vec(),
+      },
+      MemRow {
+         label:   String::from("Avail:"),
+         bytes:   mem.available_bytes,
+         tenths:  ratio_tenths(mem.available_bytes, mem.total_bytes),
+         palette: MeterPalette::MemAvail,
+         history: hist.mem_avail_tenths.to_vec(),
+      },
+      MemRow {
+         label:   String::from("Cache:"),
+         bytes:   cached_total,
+         tenths:  ratio_tenths(cached_total, mem.total_bytes),
+         palette: MeterPalette::MemCached,
+         history: hist.mem_cached_tenths.to_vec(),
+      },
+      MemRow {
+         label:   String::from("Free:"),
+         bytes:   mem.free_bytes,
+         tenths:  ratio_tenths(mem.free_bytes, mem.total_bytes),
+         palette: MeterPalette::MemFree,
+         history: hist.mem_free_tenths.to_vec(),
+      },
    ];
    if mem.swap_total_bytes > 0 {
-      rows.push((
-         format!("Swap ({}):", format_bytes(mem.swap_total_bytes)),
-         mem.swap_used_bytes,
-         ratio_tenths(mem.swap_used_bytes, mem.swap_total_bytes),
-         MeterPalette::Swap,
-         hist.mem_swap_tenths.to_vec(),
-      ));
+      rows.push(MemRow {
+         label:   format!("Swap ({}):", format_bytes(mem.swap_total_bytes)),
+         bytes:   mem.swap_used_bytes,
+         tenths:  ratio_tenths(mem.swap_used_bytes, mem.swap_total_bytes),
+         palette: MeterPalette::Swap,
+         history: hist.mem_swap_tenths.to_vec(),
+      });
    }
 
    let graph_h = if height >= rows.len() * 2 {
@@ -916,7 +937,7 @@ fn render_mem_left(
    };
    let max_bytes_w = rows
       .iter()
-      .map(|row| format_bytes(row.1).len())
+      .map(|row| format_bytes(row.bytes).len())
       .max()
       .unwrap_or(6);
    let mut lines = Vec::with_capacity(height);
@@ -928,26 +949,26 @@ fn render_mem_left(
 
 fn append_mem_row(
    lines: &mut Vec<Line<'static>>,
-   &(ref label, bytes, tenths, meter_pal, ref history): &MemRowTuple,
+   row: &MemRow,
    graph_h: usize,
    width: usize,
    max_bytes_w: usize,
    palette: &Theme,
 ) {
-   let accent = palette.gradient(meter_pal).at_tenths(tenths);
+   let accent = palette.gradient(row.palette).at_tenths(row.tenths);
    if graph_h >= 1 {
-      let bytes_text = format_bytes(bytes);
-      let pct_text = format_tenths(tenths);
+      let bytes_text = format_bytes(row.bytes);
+      let pct_text = format_tenths(row.tenths);
       let right = format!("{bytes_text:>max_bytes_w$}  {pct_text:>5}");
-      let gap = width.saturating_sub(label.len() + right.len());
+      let gap = width.saturating_sub(row.label.len() + right.len());
       lines.push(Line::from(vec![
-         fg_span(label.clone(), palette.subtle),
+         fg_span(row.label.clone(), palette.subtle),
          Span::raw(" ".repeat(gap)),
          fg_span(format!("{bytes_text:>max_bytes_w$}  "), palette.fg),
          fg_span(format!("{pct_text:>5}"), palette.subtle),
       ]));
       if graph_h >= 2 {
-         let values: Vec<u64> = history.iter().map(|&val| u64::from(val)).collect();
+         let values: Vec<u64> = row.history.iter().map(|&val| u64::from(val)).collect();
          let series = BrailleSeries {
             values:    &values,
             max_value: 1000,
@@ -957,24 +978,25 @@ fn append_mem_row(
          }
       } else {
          lines.push(Line::from(fg_span(
-            braille_spark_str(history, 1000, width),
+            braille_spark_str(&row.history, 1000, width),
             accent,
          )));
       }
       return;
    }
-   let short = label
+   let short = row
+      .label
       .split_once([':', ' '])
-      .map_or(label.as_str(), |(head, _)| head);
+      .map_or(row.label.as_str(), |(head, _)| head);
    let spark_w = width.saturating_sub(19).max(4);
    lines.push(Line::from(vec![
       fg_span(format!("{short:<5} "), palette.subtle),
-      fg_span(braille_spark_str(history, 1000, spark_w), accent),
+      fg_span(braille_spark_str(&row.history, 1000, spark_w), accent),
       fg_span(
-         format!(" {:>4}", format_tenths_whole(tenths)),
+         format!(" {:>4}", format_tenths_whole(row.tenths)),
          palette.subtle,
       ),
-      fg_span(format!(" {:>6}", format_bytes_short(bytes)), palette.fg),
+      fg_span(format!(" {:>6}", format_bytes_short(row.bytes)), palette.fg),
    ]));
 }
 
@@ -1563,12 +1585,12 @@ fn render_proc_inspector(
    frame: &mut Frame,
    area: Rect,
    proc_info: &RawProc,
-   cwd_cache: Option<&(u32, Option<String>)>,
+   cwd_cache: Option<&CachedCwd>,
    palette: &Theme,
 ) {
    let cwd = match cwd_cache {
-      Some(&(cached_pid, ref cached_cwd)) if cached_pid == proc_info.pid => {
-         cached_cwd.as_deref().unwrap_or("(unavailable)").to_owned()
+      Some(cached) if cached.pid == proc_info.pid => {
+         cached.path.as_deref().unwrap_or("(unavailable)").to_owned()
       },
       _ => String::from("loading..."),
    };

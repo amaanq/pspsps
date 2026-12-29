@@ -56,6 +56,12 @@ pub struct FleetProcEntry {
    pub pid:        u32,
 }
 
+pub struct FleetProcList {
+   pub entries:      Vec<FleetProcEntry>,
+   pub total_procs:  usize,
+   pub online_hosts: usize,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FleetProcHitboxes {
    pub filter:    Rect,
@@ -90,7 +96,7 @@ pub fn collect_fleet_procs(
    reversed: bool,
    cpu_scale: ProcCpuScale,
    filter: &str,
-) -> (Vec<FleetProcEntry>, usize, usize) {
+) -> FleetProcList {
    let needle = filter.to_ascii_lowercase();
    let mut entries = Vec::new();
    let (mut total_procs, mut online_hosts) = (0_usize, 0_usize);
@@ -145,7 +151,11 @@ pub fn collect_fleet_procs(
       ord.then_with(|| left_rec.spec.name.cmp(&right_rec.spec.name))
    });
 
-   (entries, total_procs, online_hosts)
+   FleetProcList {
+      entries,
+      total_procs,
+      online_hosts,
+   }
 }
 
 fn host_cpu_divisor(record: &HostRecord, cpu_scale: ProcCpuScale) -> u32 {

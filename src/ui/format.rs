@@ -166,26 +166,32 @@ pub fn border_pills<const N: usize>(
    (Line::from(spans).alignment(Alignment::Right), rects)
 }
 
+pub struct IntervalPills {
+   pub spans: [Span<'static>; 3],
+   pub dec:   Rect,
+   pub inc:   Rect,
+}
+
 pub fn interval_pill_spans(
    poll_interval_ms: u64,
    x: u16,
    y: u16,
    trailing: &'static str,
    palette: &Theme,
-) -> ([Span<'static>; 3], Rect, Rect) {
+) -> IntervalPills {
    let ms_text = format!(" {poll_interval_ms}ms ");
    let ms_len = u16::try_from(ms_text.len()).unwrap_or(0);
    let dec = Rect::new(x, y, 3, 1);
    let inc = Rect::new(x.saturating_add(3 + ms_len), y, 3, 1);
-   (
-      [
+   IntervalPills {
+      spans: [
          bold_span("[-]", palette.accent),
          fg_span(ms_text, palette.subtle),
          bold_span(format!("[+]{trailing}"), palette.accent),
       ],
       dec,
       inc,
-   )
+   }
 }
 
 pub fn proc_row_widget(

@@ -73,6 +73,39 @@ const NON_CPU_CHIPS: [&str; 17] = [
    "bat",
 ];
 
+#[derive(Debug, Clone, Copy, Default)]
+struct NetCounters {
+   rx_bytes: u64,
+   tx_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct DiskCounters {
+   read_bytes:  u64,
+   write_bytes: u64,
+   io_ms:       u64,
+}
+
+struct NetRates {
+   interfaces:     Vec<NetInterfaceRate>,
+   total_rx_bps:   u64,
+   total_tx_bps:   u64,
+   total_rx_bytes: u64,
+   total_tx_bytes: u64,
+}
+
+struct DiskRates {
+   devices:         Vec<DiskIoRate>,
+   total_read_bps:  u64,
+   total_write_bps: u64,
+}
+
+struct TreeFrame {
+   index:        usize,
+   row_prefix:   String,
+   child_indent: String,
+}
+
 #[derive(Debug, Default)]
 pub struct HostMetrics {
    info:     Option<HostInfo>,
@@ -81,8 +114,8 @@ pub struct HostMetrics {
 
    previous_cpu_ticks:   Option<RawCpuTicks>,
    previous_core_ticks:  Vec<RawCpuTicks>,
-   previous_net_devs:    HashMap<String, (u64, u64)>,
-   previous_disk_devs:   HashMap<String, (u64, u64, u64)>,
+   previous_net_devs:    HashMap<String, NetCounters>,
+   previous_disk_devs:   HashMap<String, DiskCounters>,
    previous_received_at: Option<Instant>,
 }
 
@@ -147,15 +180,8 @@ impl HostMetrics {
       let mem = raw_mem
          .as_ref()
          .map_or_else(MemMetrics::default, mem_metrics);
-      let (
-         net_interfaces,
-         net_inbound_bps,
-         net_outbound_bps,
-         net_inbound_bytes,
-         net_outbound_bytes,
-      ) = net_rates(&net, &self.previous_net_devs, elapsed_ms);
-      let (disk_io, disk_total_read_bps, disk_total_write_bps) =
-         disk_rates(&disks, &self.previous_disk_devs, elapsed_ms);
+      let net_rates = compute_net_rates(&net, &self.previous_net_devs, elapsed_ms);
+      let disk_rates = compute_disk_rates(&disks, &self.previous_disk_devs, elapsed_ms);
       let cpu_temp_milli = select_cpu_temp(&sensors);
       let mut sorted_gpus = gpus;
       sort_gpus(&mut sorted_gpus);
@@ -168,14 +194,14 @@ impl HostMetrics {
          cpu_freq_khz,
          mem,
          load: load.unwrap_or_default(),
-         net: net_interfaces,
-         net_total_rx_bps: net_inbound_bps,
-         net_total_tx_bps: net_outbound_bps,
-         net_total_rx_bytes: net_inbound_bytes,
-         net_total_tx_bytes: net_outbound_bytes,
-         disks: disk_io,
-         disk_total_read_bps,
-         disk_total_write_bps,
+         net: net_rates.interfaces,
+         net_total_rx_bps: net_rates.total_rx_bps,
+         net_total_tx_bps: net_rates.total_tx_bps,
+         net_total_rx_bytes: net_rates.total_rx_bytes,
+         net_total_tx_bytes: net_rates.total_tx_bytes,
+         disks: disk_rates.devices,
+         disk_total_read_bps: disk_rates.total_read_bps,
+         disk_total_write_bps: disk_rates.total_write_bps,
          mounts,
          sensors,
          cpu_temp_milli,
@@ -204,11 +230,22 @@ impl HostMetrics {
       }
       self.previous_net_devs = net
          .into_iter()
-         .map(|dev| (dev.name, (dev.rx_bytes, dev.tx_bytes)))
+         .map(|dev| {
+            (dev.name, NetCounters {
+               rx_bytes: dev.rx_bytes,
+               tx_bytes: dev.tx_bytes,
+            })
+         })
          .collect();
       self.previous_disk_devs = disks
          .into_iter()
-         .map(|dev| (dev.name, (dev.read_bytes, dev.write_bytes, dev.io_ms)))
+         .map(|dev| {
+            (dev.name, DiskCounters {
+               read_bytes:  dev.read_bytes,
+               write_bytes: dev.write_bytes,
+               io_ms:       dev.io_ms,
+            })
+         })
          .collect();
       self.previous_received_at = Some(received_at);
    }
@@ -402,30 +439,34 @@ fn is_loopback(name: &str) -> bool {
    matches!(name, "lo" | "lo0")
 }
 
-fn net_rates(
+fn compute_net_rates(
    current: &[RawNetDev],
-   previous: &HashMap<String, (u64, u64)>,
+   previous: &HashMap<String, NetCounters>,
    elapsed_ms: u128,
-) -> (Vec<NetInterfaceRate>, u64, u64, u64, u64) {
-   let mut rates = Vec::with_capacity(current.len());
-   let (mut total_rx, mut total_tx, mut inbound_bytes, mut outbound_bytes) =
-      (0_u64, 0_u64, 0_u64, 0_u64);
+) -> NetRates {
+   let mut rates = NetRates {
+      interfaces:     Vec::with_capacity(current.len()),
+      total_rx_bps:   0,
+      total_tx_bps:   0,
+      total_rx_bytes: 0,
+      total_tx_bytes: 0,
+   };
    for dev in current {
-      let (rx_delta, tx_delta) = previous.get(&dev.name).copied().map_or((0, 0), |(rx, tx)| {
+      let (rx_delta, tx_delta) = previous.get(&dev.name).copied().map_or((0, 0), |prev| {
          (
-            dev.rx_bytes.saturating_sub(rx),
-            dev.tx_bytes.saturating_sub(tx),
+            dev.rx_bytes.saturating_sub(prev.rx_bytes),
+            dev.tx_bytes.saturating_sub(prev.tx_bytes),
          )
       });
       let rx_bps = bytes_per_sec(rx_delta, elapsed_ms);
       let tx_bps = bytes_per_sec(tx_delta, elapsed_ms);
       if !is_loopback(&dev.name) {
-         total_rx = total_rx.saturating_add(rx_bps);
-         total_tx = total_tx.saturating_add(tx_bps);
-         inbound_bytes = inbound_bytes.saturating_add(dev.rx_bytes);
-         outbound_bytes = outbound_bytes.saturating_add(dev.tx_bytes);
+         rates.total_rx_bps = rates.total_rx_bps.saturating_add(rx_bps);
+         rates.total_tx_bps = rates.total_tx_bps.saturating_add(tx_bps);
+         rates.total_rx_bytes = rates.total_rx_bytes.saturating_add(dev.rx_bytes);
+         rates.total_tx_bytes = rates.total_tx_bytes.saturating_add(dev.tx_bytes);
       }
-      rates.push(NetInterfaceRate {
+      rates.interfaces.push(NetInterfaceRate {
          name:             dev.name.clone(),
          rx_bytes_per_sec: rx_bps,
          tx_bytes_per_sec: tx_bps,
@@ -433,24 +474,24 @@ fn net_rates(
          tx_total_bytes:   dev.tx_bytes,
       });
    }
-   rates.sort_by(|left, right| {
+   rates.interfaces.sort_by(|left, right| {
       right
          .rx_bytes_per_sec
          .saturating_add(right.tx_bytes_per_sec)
          .cmp(&left.rx_bytes_per_sec.saturating_add(left.tx_bytes_per_sec))
          .then_with(|| left.name.cmp(&right.name))
    });
-   (rates, total_rx, total_tx, inbound_bytes, outbound_bytes)
+   rates
 }
 
-fn disk_rates(
+fn compute_disk_rates(
    current: &[RawDiskDev],
-   previous: &HashMap<String, (u64, u64, u64)>,
+   previous: &HashMap<String, DiskCounters>,
    elapsed_ms: u128,
-) -> (Vec<DiskIoRate>, u64, u64) {
+) -> DiskRates {
    let names: HashSet<&str> = current.iter().map(|dev| dev.name.as_str()).collect();
-   let mut rates = Vec::new();
-   let (mut total_read, mut total_write) = (0_u64, 0_u64);
+   let mut devices = Vec::new();
+   let (mut total_read_bps, mut total_write_bps) = (0_u64, 0_u64);
    for dev in current {
       let is_virtual = dev.name.starts_with("loop")
          || dev.name.starts_with("ram")
@@ -459,16 +500,13 @@ fn disk_rates(
          continue;
       }
       let (read_delta, write_delta, io_delta) =
-         previous
-            .get(&dev.name)
-            .copied()
-            .map_or((0, 0, 0), |(rd, wr, io)| {
-               (
-                  dev.read_bytes.saturating_sub(rd),
-                  dev.write_bytes.saturating_sub(wr),
-                  dev.io_ms.saturating_sub(io),
-               )
-            });
+         previous.get(&dev.name).copied().map_or((0, 0, 0), |prev| {
+            (
+               dev.read_bytes.saturating_sub(prev.read_bytes),
+               dev.write_bytes.saturating_sub(prev.write_bytes),
+               dev.io_ms.saturating_sub(prev.io_ms),
+            )
+         });
       let read_bps = bytes_per_sec(read_delta, elapsed_ms);
       let write_bps = bytes_per_sec(write_delta, elapsed_ms);
       let busy_tenths = if elapsed_ms == 0 {
@@ -476,9 +514,9 @@ fn disk_rates(
       } else {
          scale_tenths(io_delta, u64::try_from(elapsed_ms).unwrap_or(u64::MAX))
       };
-      total_read = total_read.saturating_add(read_bps);
-      total_write = total_write.saturating_add(write_bps);
-      rates.push(DiskIoRate {
+      total_read_bps = total_read_bps.saturating_add(read_bps);
+      total_write_bps = total_write_bps.saturating_add(write_bps);
+      devices.push(DiskIoRate {
          name: dev.name.clone(),
          label: dev.label.clone(),
          model: dev.model.clone(),
@@ -487,7 +525,7 @@ fn disk_rates(
          busy_tenths,
       });
    }
-   rates.sort_by(|left, right| {
+   devices.sort_by(|left, right| {
       left
          .label
          .as_deref()
@@ -495,7 +533,11 @@ fn disk_rates(
          .cmp(right.label.as_deref().unwrap_or(&right.name))
          .then_with(|| left.name.cmp(&right.name))
    });
-   (rates, total_read, total_write)
+   DiskRates {
+      devices,
+      total_read_bps,
+      total_write_bps,
+   }
 }
 
 fn sort_gpus(gpus: &mut [RawGpu]) {
@@ -631,19 +673,25 @@ fn build_tree_rows(
    visited: &mut HashSet<usize>,
    rows: &mut Vec<ProcRow>,
 ) {
-   let mut stack: Vec<(usize, String, String)> = roots
+   let mut stack: Vec<TreeFrame> = roots
       .iter()
       .rev()
-      .map(|index| (*index, String::new(), String::new()))
+      .map(|&index| {
+         TreeFrame {
+            index,
+            row_prefix: String::new(),
+            child_indent: String::new(),
+         }
+      })
       .collect();
-   while let Some((index, row_prefix, child_indent)) = stack.pop() {
-      if !visited.insert(index) {
+   while let Some(frame) = stack.pop() {
+      if !visited.insert(frame.index) {
          continue;
       }
-      let proc = &procs[index];
+      let proc = &procs[frame.index];
       rows.push(ProcRow {
-         proc_index: index,
-         prefix:     row_prefix,
+         proc_index: frame.index,
+         prefix:     frame.row_prefix,
       });
       let kids = children.get(&proc.pid).cloned().unwrap_or_default();
       let ordered = sorted_indices(procs, kids, sort_key, reversed);
@@ -655,10 +703,14 @@ fn build_tree_rows(
          } else {
             "\u{251c}\u{2500} "
          };
-         let next_row_prefix = format!("{child_indent}{connector}");
+         let next_row_prefix = format!("{}{connector}", frame.child_indent);
          let indent_suffix = if last { "   " } else { "\u{2502}  " };
-         let next_indent = format!("{child_indent}{indent_suffix}");
-         stack.push((child, next_row_prefix, next_indent));
+         let next_indent = format!("{}{indent_suffix}", frame.child_indent);
+         stack.push(TreeFrame {
+            index:        child,
+            row_prefix:   next_row_prefix,
+            child_indent: next_indent,
+         });
       }
    }
 }

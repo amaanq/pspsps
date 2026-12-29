@@ -61,6 +61,7 @@ use crate::{
    },
    transport::FleetManager,
    types::{
+      CachedCwd,
       ConnectionState,
       DetailBox,
       DetailBoxes,
@@ -69,6 +70,8 @@ use crate::{
       HostId,
       HostSortKey,
       HostSpec,
+      MAX_INTERVAL_MS,
+      MIN_INTERVAL_MS,
       OsKind,
       ProcCpuScale,
       ProcRow,
@@ -84,6 +87,7 @@ use crate::{
       fleet_procs::{
          FleetProcEntry,
          FleetProcHitboxes,
+         FleetProcList,
          FleetProcView,
          collect_fleet_procs,
          render_fleet_procs,
@@ -106,10 +110,9 @@ use crate::{
 
 const POLL_TIMEOUT: Duration = Duration::from_millis(16);
 const TOAST_TTL: Duration = Duration::from_secs(3);
+const RECONNECT_TICK: Duration = Duration::from_secs(1);
 const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(400);
 const INTERVAL_STEP_MS: u64 = 100;
-const INTERVAL_MIN_MS: u64 = 100;
-const INTERVAL_MAX_MS: u64 = 60_000;
 const INTERVAL_DEBOUNCE: Duration = Duration::from_millis(350);
 
 pub struct HostRecord {
@@ -119,7 +122,7 @@ pub struct HostRecord {
    pub state:            ConnectionState,
    pub last_error:       Option<String>,
    pub metrics:          HostMetrics,
-   pub cwd_cache:        Option<(u32, Option<String>)>,
+   pub cwd_cache:        Option<CachedCwd>,
    pub rtt_micros:       Option<u32>,
 }
 
@@ -324,7 +327,7 @@ impl<'mgr> App<'mgr> {
             .records
             .iter()
             .any(|rec| matches!(rec.state, ConnectionState::Reconnecting(_)));
-         if has_reconnecting && self.last_tick_redraw.elapsed() >= Duration::from_secs(1) {
+         if has_reconnecting && self.last_tick_redraw.elapsed() >= RECONNECT_TICK {
             self.needs_redraw = true;
             self.last_tick_redraw = Instant::now();
          }
@@ -384,7 +387,9 @@ impl<'mgr> App<'mgr> {
                record.metrics.ingest_frame(*frame);
             }
          },
-         HostEventKind::ProcCwd { pid, cwd } => record.cwd_cache = Some((pid, cwd)),
+         HostEventKind::ProcCwd { pid, cwd } => {
+            record.cwd_cache = Some(CachedCwd { pid, path: cwd });
+         },
          HostEventKind::Rtt(rtt_micros) => record.rtt_micros = Some(rtt_micros),
          HostEventKind::TransportChanged(transport) => record.active_transport = transport,
       }
@@ -444,7 +449,7 @@ impl<'mgr> App<'mgr> {
       } else if hit.sort.contains(pos) {
          self.fleet_procs.sort_key = self.fleet_procs.sort_key.next();
       } else {
-         let entries = self.current_fleet_procs().0;
+         let entries = self.current_fleet_procs().entries;
          let Some((row, activated)) = click_table_row(
             &mut self.fleet_procs.table_state,
             &mut self.fleet_procs.last_click,
@@ -623,7 +628,7 @@ impl<'mgr> App<'mgr> {
          (KeyCode::PageUp, _) => self.scroll_fleet_procs(-15),
          (KeyCode::Char('g'), _) => self.fleet_procs.table_state.select(Some(0)),
          (KeyCode::Char('G'), _) => {
-            let last = self.current_fleet_procs().0.len().saturating_sub(1);
+            let last = self.current_fleet_procs().entries.len().saturating_sub(1);
             self.fleet_procs.table_state.select(Some(last));
          },
          (KeyCode::Left | KeyCode::Char('h'), _) => {
@@ -650,7 +655,7 @@ impl<'mgr> App<'mgr> {
    }
 
    fn selected_fleet_proc(&self) -> Option<FleetProcEntry> {
-      let entries = self.current_fleet_procs().0;
+      let entries = self.current_fleet_procs().entries;
       entries
          .get(self.fleet_procs.table_state.selected()?)
          .copied()
@@ -798,12 +803,12 @@ impl<'mgr> App<'mgr> {
          self
             .poll_interval_ms
             .saturating_sub(delta.unsigned_abs().saturating_mul(INTERVAL_STEP_MS))
-            .max(INTERVAL_MIN_MS)
+            .max(MIN_INTERVAL_MS)
       } else {
          self
             .poll_interval_ms
             .saturating_add(delta.cast_unsigned().saturating_mul(INTERVAL_STEP_MS))
-            .min(INTERVAL_MAX_MS)
+            .min(MAX_INTERVAL_MS)
       };
       if next_ms == self.poll_interval_ms {
          return;
@@ -843,7 +848,7 @@ impl<'mgr> App<'mgr> {
    }
 
    fn scroll_fleet_procs(&mut self, delta: isize) {
-      let count = self.current_fleet_procs().0.len();
+      let count = self.current_fleet_procs().entries.len();
       scroll_table(&mut self.fleet_procs.table_state, delta, count);
    }
 
@@ -856,7 +861,7 @@ impl<'mgr> App<'mgr> {
       self.set_toast(String::from(mode));
    }
 
-   fn current_fleet_procs(&self) -> (Vec<FleetProcEntry>, usize, usize) {
+   fn current_fleet_procs(&self) -> FleetProcList {
       collect_fleet_procs(
          &self.records,
          self.fleet_procs.sort_key,
@@ -1066,24 +1071,24 @@ impl<'mgr> App<'mgr> {
    }
 
    fn render_fleet_procs_screen(&mut self, frame: &mut Frame, area: Rect) {
-      let (entries, total_procs, online_hosts) = self.current_fleet_procs();
-      clamp_table_selection(&mut self.fleet_procs.table_state, entries.len());
+      let fleet = self.current_fleet_procs();
+      clamp_table_selection(&mut self.fleet_procs.table_state, fleet.entries.len());
       let mut view = FleetProcView {
-         records: &self.records,
-         entries: &entries,
-         total_procs,
-         online_hosts,
-         sort_key: self.fleet_procs.sort_key,
-         reversed: self.fleet_procs.reversed,
-         cpu_scale: self.flags.proc_cpu_scale,
-         filter_text: &self.fleet_procs.filter.text,
-         filter_active: self.fleet_procs.filter.active,
-         paused: self.flags.paused,
+         records:          &self.records,
+         entries:          &fleet.entries,
+         total_procs:      fleet.total_procs,
+         online_hosts:     fleet.online_hosts,
+         sort_key:         self.fleet_procs.sort_key,
+         reversed:         self.fleet_procs.reversed,
+         cpu_scale:        self.flags.proc_cpu_scale,
+         filter_text:      &self.fleet_procs.filter.text,
+         filter_active:    self.fleet_procs.filter.active,
+         paused:           self.flags.paused,
          poll_interval_ms: self.poll_interval_ms,
-         toast: self.toast.as_ref().map(|item| item.message.as_str()),
-         theme: &self.theme,
-         table_state: &mut self.fleet_procs.table_state,
-         hitboxes: &mut self.fleet_procs.hitboxes,
+         toast:            self.toast.as_ref().map(|item| item.message.as_str()),
+         theme:            &self.theme,
+         table_state:      &mut self.fleet_procs.table_state,
+         hitboxes:         &mut self.fleet_procs.hitboxes,
       };
       render_fleet_procs(frame, area, &mut view);
    }

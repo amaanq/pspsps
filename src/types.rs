@@ -4,6 +4,7 @@ use std::{
       VecDeque,
    },
    fmt,
+   str::FromStr,
    time::{
       Duration,
       Instant,
@@ -13,6 +14,15 @@ use std::{
 pub type HostId = usize;
 
 pub const HISTORY_LEN: usize = 600;
+pub const DEFAULT_INTERVAL_MS: u64 = 1000;
+pub const MIN_INTERVAL_MS: u64 = 100;
+pub const MAX_INTERVAL_MS: u64 = 60_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedCwd {
+   pub pid:  u32,
+   pub path: Option<String>,
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ProcCpuScale {
@@ -51,6 +61,18 @@ impl fmt::Display for TransportKind {
       match *self {
          Self::Ssh => f.write_str("ssh"),
          Self::Qsh => f.write_str("qsh"),
+      }
+   }
+}
+
+impl FromStr for TransportKind {
+   type Err = ();
+
+   fn from_str(raw: &str) -> Result<Self, Self::Err> {
+      match raw {
+         "ssh" => Ok(Self::Ssh),
+         "qsh" => Ok(Self::Qsh),
+         _ => Err(()),
       }
    }
 }
@@ -100,6 +122,18 @@ impl fmt::Display for OsKind {
       match *self {
          Self::Linux => f.write_str("linux"),
          Self::Darwin => f.write_str("darwin"),
+      }
+   }
+}
+
+impl FromStr for OsKind {
+   type Err = ();
+
+   fn from_str(raw: &str) -> Result<Self, Self::Err> {
+      match raw {
+         "linux" => Ok(Self::Linux),
+         "darwin" => Ok(Self::Darwin),
+         _ => Err(()),
       }
    }
 }
@@ -267,6 +301,33 @@ pub enum GpuVendor {
    Intel,
    Apple,
    Other,
+}
+
+impl GpuVendor {
+   #[must_use]
+   pub fn from_pci_hex(vendor_hex: &str) -> Self {
+      match vendor_hex.trim() {
+         "0x1002" | "0X1002" => Self::Amd,
+         "0x8086" | "0X8086" => Self::Intel,
+         "0x10de" | "0x10DE" | "0X10de" | "0X10DE" => Self::Nvidia,
+         _ => Self::Other,
+      }
+   }
+}
+
+impl FromStr for GpuVendor {
+   type Err = ();
+
+   fn from_str(raw: &str) -> Result<Self, Self::Err> {
+      match raw {
+         "amd" => Ok(Self::Amd),
+         "nvidia" => Ok(Self::Nvidia),
+         "intel" => Ok(Self::Intel),
+         "apple" => Ok(Self::Apple),
+         "other" => Ok(Self::Other),
+         _ => Err(()),
+      }
+   }
 }
 
 impl fmt::Display for GpuVendor {

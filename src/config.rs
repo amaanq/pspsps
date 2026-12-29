@@ -22,7 +22,9 @@ use crate::{
       Result,
    },
    types::{
+      DEFAULT_INTERVAL_MS,
       HostSpec,
+      MIN_INTERVAL_MS,
       TransportKind,
    },
    ui::theme::{
@@ -31,8 +33,6 @@ use crate::{
    },
 };
 
-const DEFAULT_INTERVAL_MS: u64 = 1000;
-const MIN_INTERVAL_MS: u64 = 100;
 const CONFIG_DIR_NAME: &str = "swarm";
 const IGNORED_SSH_HOSTS: [&str; 4] = ["github.com", "gitlab.com", "codeberg.org", "bitbucket.org"];
 
@@ -134,9 +134,9 @@ impl AppConfig {
       {
          cfg.hosts
             .into_iter()
-            .map(|(mut spec, override_transport, _)| {
-               spec.transport = override_transport.unwrap_or(default_transport);
-               spec
+            .map(|mut host| {
+               host.spec.transport = host.transport.unwrap_or(default_transport);
+               host.spec
             })
             .collect()
       } else {
@@ -159,19 +159,39 @@ impl AppConfig {
    }
 }
 
+#[derive(Debug)]
+struct Spanned<T> {
+   value: T,
+   line:  usize,
+}
+
+#[derive(Debug)]
+struct ThemeOverride {
+   key:   String,
+   value: String,
+   line:  usize,
+}
+
+#[derive(Debug)]
+struct ConfiguredHost {
+   spec:      HostSpec,
+   transport: Option<TransportKind>,
+   line:      usize,
+}
+
 #[derive(Debug, Default)]
 struct FileConfig {
    path:            PathBuf,
-   interval_ms:     Option<(u64, usize)>,
+   interval_ms:     Option<Spanned<u64>>,
    show_hidden:     Option<bool>,
    hide_offline:    Option<bool>,
    local_fast_path: Option<bool>,
    transport:       Option<TransportKind>,
-   theme_name:      Option<(String, usize)>,
+   theme_name:      Option<Spanned<String>>,
    themes_dir:      Option<PathBuf>,
-   theme_overrides: Vec<(String, String, usize)>,
+   theme_overrides: Vec<ThemeOverride>,
    exclude:         Vec<String>,
-   hosts:           Vec<(HostSpec, Option<TransportKind>, usize)>,
+   hosts:           Vec<ConfiguredHost>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -224,11 +244,11 @@ fn parse_config(path: &Path, content: &str) -> Result<FileConfig> {
                ));
             }
             section = Section::HostTable;
-            cfg.hosts.push((
-               HostSpec::new(String::new(), TransportKind::Ssh),
-               None,
-               line_num,
-            ));
+            cfg.hosts.push(ConfiguredHost {
+               spec:      HostSpec::new(String::new(), TransportKind::Ssh),
+               transport: None,
+               line:      line_num,
+            });
          } else if let Some(name) = line
             .strip_prefix('[')
             .and_then(|rest| rest.strip_suffix(']'))
@@ -275,11 +295,11 @@ fn parse_config(path: &Path, content: &str) -> Result<FileConfig> {
       apply_config_assignment(&mut cfg, section, path, line_num, key, value)?;
    }
 
-   for &(ref spec, _, line_num) in &cfg.hosts {
-      if spec.name.is_empty() {
+   for host in &cfg.hosts {
+      if host.spec.name.is_empty() {
          return Err(cfg_err(
             path,
-            line_num,
+            host.line,
             "host entry is missing required key `name`",
          ));
       }
@@ -299,14 +319,16 @@ fn apply_config_assignment(
    match section {
       Section::TopLevel => {
          match (key, value) {
-            ("interval_ms", TomlVal::Int(ms)) => cfg.interval_ms = Some((ms, line)),
+            ("interval_ms", TomlVal::Int(ms)) => {
+               cfg.interval_ms = Some(Spanned { value: ms, line });
+            },
             ("show_hidden", TomlVal::Bool(show)) => cfg.show_hidden = Some(show),
             ("hide_offline", TomlVal::Bool(hide)) => cfg.hide_offline = Some(hide),
             ("local_fast_path", TomlVal::Bool(enabled)) => cfg.local_fast_path = Some(enabled),
             ("transport", TomlVal::Str(kind)) => {
                cfg.transport = Some(parse_transport(path, line, &kind)?);
             },
-            ("theme", TomlVal::Str(name)) => cfg.theme_name = Some((name, line)),
+            ("theme", TomlVal::Str(name)) => cfg.theme_name = Some(Spanned { value: name, line }),
             ("themes_dir", TomlVal::Str(dir)) => cfg.themes_dir = Some(PathBuf::from(dir)),
             ("exclude", TomlVal::StrArray(patterns)) => cfg.exclude = patterns,
             ("interval_ms", _) => return Err(type_err("an integer")),
@@ -320,18 +342,18 @@ fn apply_config_assignment(
          }
       },
       Section::HostTable => {
-         let Some(&mut (ref mut spec, ref mut transport, _)) = cfg.hosts.last_mut() else {
+         let Some(host) = cfg.hosts.last_mut() else {
             return Err(cfg_err(path, line, "expected a host entry"));
          };
          match (key, value) {
-            ("name", TomlVal::Str(name)) => spec.name = name,
-            ("target", TomlVal::Str(target)) => spec.target = Some(target),
-            ("label", TomlVal::Str(label)) => spec.label = Some(label),
-            ("arch", TomlVal::Str(arch)) => spec.arch_hint = Some(arch),
-            ("hidden", TomlVal::Bool(hidden)) => spec.hidden = hidden,
-            ("ssh_args", TomlVal::StrArray(args)) => spec.ssh_args = args,
+            ("name", TomlVal::Str(name)) => host.spec.name = name,
+            ("target", TomlVal::Str(target)) => host.spec.target = Some(target),
+            ("label", TomlVal::Str(label)) => host.spec.label = Some(label),
+            ("arch", TomlVal::Str(arch)) => host.spec.arch_hint = Some(arch),
+            ("hidden", TomlVal::Bool(hidden)) => host.spec.hidden = hidden,
+            ("ssh_args", TomlVal::StrArray(args)) => host.spec.ssh_args = args,
             ("transport", TomlVal::Str(kind)) => {
-               *transport = Some(parse_transport(path, line, &kind)?);
+               host.transport = Some(parse_transport(path, line, &kind)?);
             },
             ("name" | "target" | "label" | "arch", _) => return Err(type_err("a string")),
             ("transport", _) => return Err(type_err("a string (`\"ssh\"` or `\"qsh\"`)")),
@@ -344,24 +366,24 @@ fn apply_config_assignment(
          let TomlVal::Str(color_text) = value else {
             return Err(type_err("a color string (ANSI name or `#rrggbb`)"));
          };
-         cfg.theme_overrides.push((key.to_owned(), color_text, line));
+         cfg.theme_overrides.push(ThemeOverride {
+            key: key.to_owned(),
+            value: color_text,
+            line,
+         });
       },
    }
    Ok(())
 }
 
 fn parse_transport(path: &Path, line: usize, raw: &str) -> Result<TransportKind> {
-   match raw {
-      "ssh" => Ok(TransportKind::Ssh),
-      "qsh" => Ok(TransportKind::Qsh),
-      _ => {
-         Err(cfg_err(
-            path,
-            line,
-            format!("unsupported transport `{raw}` (expected `ssh` or `qsh`)"),
-         ))
-      },
-   }
+   raw.parse().map_err(|()| {
+      cfg_err(
+         path,
+         line,
+         format!("unsupported transport `{raw}` (expected `ssh` or `qsh`)"),
+      )
+   })
 }
 
 fn parse_toml_value(path: &Path, line: usize, raw: &str) -> Result<TomlVal> {
@@ -510,15 +532,15 @@ fn resolve_theme(cli: &Cli, file_config: Option<&FileConfig>) -> Result<Theme> {
    let mut resolved = if let Some(ref name) = cli.theme {
       load_named_theme(name, extra_dir, None)?
    } else if let Some(cfg) = file_config
-      && let Some((ref name, line)) = cfg.theme_name
+      && let Some(ref spanned) = cfg.theme_name
    {
-      load_named_theme(name, extra_dir, Some((&cfg.path, line)))?
+      load_named_theme(&spanned.value, extra_dir, Some((&cfg.path, spanned.line)))?
    } else {
       Theme::ansi()
    };
    if let Some(cfg) = file_config {
-      for &(ref key, ref value, line) in &cfg.theme_overrides {
-         apply_theme_entry(&mut resolved, &cfg.path, line, key, value)?;
+      for item in &cfg.theme_overrides {
+         apply_theme_entry(&mut resolved, &cfg.path, item.line, &item.key, &item.value)?;
       }
    }
    Ok(resolved)
@@ -642,16 +664,19 @@ fn resolve_interval(cli: &Cli, file_config: Option<&FileConfig>) -> Result<Durat
       return Ok(Duration::from_millis(ms));
    }
    if let Some(cfg) = file_config
-      && let Some((ms, line)) = cfg.interval_ms
+      && let Some(ref spanned) = cfg.interval_ms
    {
-      if ms < MIN_INTERVAL_MS {
+      if spanned.value < MIN_INTERVAL_MS {
          return Err(cfg_err(
             &cfg.path,
-            line,
-            format!("interval_ms must be at least {MIN_INTERVAL_MS} ms, got {ms}"),
+            spanned.line,
+            format!(
+               "interval_ms must be at least {MIN_INTERVAL_MS} ms, got {}",
+               spanned.value
+            ),
          ));
       }
-      return Ok(Duration::from_millis(ms));
+      return Ok(Duration::from_millis(spanned.value));
    }
    Ok(Duration::from_millis(DEFAULT_INTERVAL_MS))
 }
