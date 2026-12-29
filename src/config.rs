@@ -34,12 +34,12 @@ use crate::{
    },
 };
 
-const CONFIG_DIR_NAME: &str = "swarm";
+const CONFIG_DIR_NAME: &str = "pspsps";
 const IGNORED_SSH_HOSTS: [&str; 4] = ["github.com", "gitlab.com", "codeberg.org", "bitbucket.org"];
 
 /// Native multi-host system monitor over plain SSH.
 #[derive(Debug, Parse)]
-#[pound(name = "swarm")]
+#[pound(name = "pspsps")]
 #[expect(
    clippy::struct_excessive_bools,
    reason = "independent CLI flags parsed by pound"
@@ -49,12 +49,12 @@ pub struct Cli {
    /// SSH config.
    pub hosts: Vec<String>,
 
-   /// Path to a swarm TOML config file.
-   #[pound(long, short = 'c', env = "SWARM_CONFIG", value_name = "PATH")]
+   /// Path to a pspsps TOML config file.
+   #[pound(long, short = 'c', env = "PSPSPS_CONFIG", value_name = "PATH")]
    pub config: Option<PathBuf>,
 
    /// Probe interval in milliseconds (minimum 100).
-   #[pound(long, short = 'i', env = "SWARM_INTERVAL_MS", value_name = "MS")]
+   #[pound(long, short = 'i', env = "PSPSPS_INTERVAL_MS", value_name = "MS")]
    pub interval_ms: Option<u64>,
 
    /// Hide offline hosts in the overview (toggle live with `o`).
@@ -87,11 +87,11 @@ pub struct Cli {
 
    /// Theme name (`ansi`, `mono`, a theme file name, or a `.toml` / `.theme`
    /// path).
-   #[pound(long, env = "SWARM_THEME", value_name = "NAME")]
+   #[pound(long, env = "PSPSPS_THEME", value_name = "NAME")]
    pub theme: Option<String>,
 
    /// Additional directory searched for `<name>.toml` / `<name>.theme` files.
-   #[pound(long, env = "SWARM_THEMES_DIR", value_name = "PATH")]
+   #[pound(long, env = "PSPSPS_THEMES_DIR", value_name = "PATH")]
    pub themes_dir: Option<PathBuf>,
 }
 

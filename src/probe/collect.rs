@@ -185,12 +185,12 @@ pub fn bootstrap_script(interval_ms: u64) -> String {
    let slow_every = 2000_u64.div_ceil(clamped).max(1);
    let label_every = 60_000_u64.div_ceil(clamped).max(1);
    SCRIPT_TEMPLATE
-      .replace("@SWARM_INTERVAL_MS@", &clamped.to_string())
-      .replace("@SWARM_SLEEP@", &sleep_command)
-      .replace("@SWARM_PROC_EVERY@", &proc_every.to_string())
-      .replace("@SWARM_MED_EVERY@", &med_every.to_string())
-      .replace("@SWARM_SLOW_EVERY@", &slow_every.to_string())
-      .replace("@SWARM_LABEL_EVERY@", &label_every.to_string())
+      .replace("@PSPSPS_INTERVAL_MS@", &clamped.to_string())
+      .replace("@PSPSPS_SLEEP@", &sleep_command)
+      .replace("@PSPSPS_PROC_EVERY@", &proc_every.to_string())
+      .replace("@PSPSPS_MED_EVERY@", &med_every.to_string())
+      .replace("@PSPSPS_SLOW_EVERY@", &slow_every.to_string())
+      .replace("@PSPSPS_LABEL_EVERY@", &label_every.to_string())
 }
 
 #[must_use]
@@ -199,10 +199,10 @@ pub fn cwd_probe_command(os_kind: OsKind, pid: u32) -> String {
       OsKind::Linux => format!("readlink /proc/{pid}/cwd 2>/dev/null"),
       OsKind::Darwin => {
          format!(
-            "SWARM_BIN=$(command -v swarm 2>/dev/null || ([ -x /run/current-system/sw/bin/swarm ] \
-             && echo /run/current-system/sw/bin/swarm)); if [ -n \"$SWARM_BIN\" ]; then exec \
-             \"$SWARM_BIN\" --probe-cwd {pid}; fi; lsof -a -d cwd -Fn -p {pid} 2>/dev/null | sed \
-             -n 's/^n//p' | head -n 1"
+            "PSPSPS_BIN=$(command -v pspsps 2>/dev/null || ([ -x \
+             /run/current-system/sw/bin/pspsps ] && echo /run/current-system/sw/bin/pspsps)); if \
+             [ -n \"$PSPSPS_BIN\" ]; then exec \"$PSPSPS_BIN\" --probe-cwd {pid}; fi; lsof -a -d \
+             cwd -Fn -p {pid} 2>/dev/null | sed -n 's/^n//p' | head -n 1"
          )
       },
    }
@@ -216,15 +216,15 @@ fn format_sleep_command(interval_ms: u64) -> String {
    format!("sleep {whole_seconds}.{fractional_ms:03} 2>/dev/null || sleep {fallback}")
 }
 
-const SCRIPT_TEMPLATE: &str = r#"SWARM_BIN=$(command -v swarm 2>/dev/null || ([ -x /run/current-system/sw/bin/swarm ] && echo /run/current-system/sw/bin/swarm))
-if [ -n "$SWARM_BIN" ]; then
-   exec "$SWARM_BIN" --probe --interval-ms @SWARM_INTERVAL_MS@
+const SCRIPT_TEMPLATE: &str = r#"PSPSPS_BIN=$(command -v pspsps 2>/dev/null || ([ -x /run/current-system/sw/bin/pspsps ] && echo /run/current-system/sw/bin/pspsps))
+if [ -n "$PSPSPS_BIN" ]; then
+   exec "$PSPSPS_BIN" --probe --interval-ms @PSPSPS_INTERVAL_MS@
 fi
 OS=$(uname -s)
-PROC_EVERY=@SWARM_PROC_EVERY@
-MED_EVERY=@SWARM_MED_EVERY@
-SLOW_EVERY=@SWARM_SLOW_EVERY@
-LABEL_EVERY=@SWARM_LABEL_EVERY@
+PROC_EVERY=@PSPSPS_PROC_EVERY@
+MED_EVERY=@PSPSPS_MED_EVERY@
+SLOW_EVERY=@PSPSPS_SLOW_EVERY@
+LABEL_EVERY=@PSPSPS_LABEL_EVERY@
 if [ "$OS" = "Darwin" ]; then
    BOOT_SEC=$(sysctl -n kern.boottime 2>/dev/null | sed -n 's/.*{ sec = \([0-9]*\).*/\1/p')
    [ -n "$BOOT_SEC" ] || BOOT_SEC=0
@@ -281,7 +281,7 @@ if [ "$OS" = "Darwin" ]; then
          ps -axo pid=,ppid=,user=,state=,pcpu=,rss=,vsz=,etime=,args= 2>/dev/null
       fi
       echo "@END $SEQ"
-      @SWARM_SLEEP@
+      @PSPSPS_SLEEP@
    done
 else
    echo "@HELLO os=linux arch=$(uname -m) host=$(hostname 2>/dev/null || cat /proc/sys/kernel/hostname 2>/dev/null) cpus=$(nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo 2>/dev/null || echo 1) mem_total=$(awk '/^MemTotal:/{print $2*1024; exit}' /proc/meminfo 2>/dev/null || echo 0) page_size=$(getconf PAGESIZE 2>/dev/null || echo 4096) boot=$(awk '/^btime /{print $2; exit}' /proc/stat 2>/dev/null || echo 0)"
@@ -414,7 +414,7 @@ else
          ps -eo pid=,ppid=,user:16=,stat=,nlwp=,pcpu=,rss=,vsz=,etime=,args= 2>/dev/null || ps -eo pid=,ppid=,user:16=,stat=,pcpu=,rss=,vsz=,etime=,args= 2>/dev/null
       fi
       echo "@END $SEQ"
-      @SWARM_SLEEP@
+      @PSPSPS_SLEEP@
    done
 fi
 "#;

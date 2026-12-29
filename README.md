@@ -1,16 +1,16 @@
-# swarm
+# pspsps
 
 Native multi-host system monitor over plain `ssh` (or opt-in `qsh` / quicsh). No remote daemon, no open ports, no Python or Go.
 
 ## Usage
 
 ```sh
-swarm                         # load from config file or SSH config
-swarm host1 host2 host3       # monitor specific hosts
-swarm --qsh                   # use quicsh (with automatic ssh fallback for SSH-only hosts)
-swarm --qsh --hide-offline    # hide offline hosts (toggle live with `o`)
-swarm --theme /etc/btop/themes/rose-pine.theme
-swarm -c ~/.config/swarm/config.toml -i 1000
+pspsps                         # load from config file or SSH config
+pspsps host1 host2 host3       # monitor specific hosts
+pspsps --qsh                   # use quicsh (with automatic ssh fallback for SSH-only hosts)
+pspsps --qsh --hide-offline    # hide offline hosts (toggle live with `o`)
+pspsps --theme /etc/btop/themes/rose-pine.theme
+pspsps -c ~/.config/pspsps/config.toml -i 1000
 ```
 
 ## Building with in-process `quicsh`
@@ -23,7 +23,7 @@ cargo build --release --features quicsh
 
 ## Config
 
-Checked in order: `--config`, `$SWARM_CONFIG`, `$XDG_CONFIG_HOME/swarm/config.toml`, `/etc/swarm/config.toml`, then `/etc/ssh/ssh_config` + `~/.ssh/config`.
+Checked in order: `--config`, `$PSPSPS_CONFIG`, `$XDG_CONFIG_HOME/pspsps/config.toml`, `/etc/pspsps/config.toml`, then `/etc/ssh/ssh_config` + `~/.ssh/config`.
 
 ```toml
 interval_ms = 1000
@@ -47,9 +47,9 @@ transport = "qsh"
 
 ## Theming
 
-By default `swarm` uses the terminal's native ANSI 16-color palette and transparent background (`theme = "ansi"`), and automatically disables color when `NO_COLOR` is set.
+By default `pspsps` uses the terminal's native ANSI 16-color palette and transparent background (`theme = "ansi"`), and automatically disables color when `NO_COLOR` is set.
 
-You can select a theme file via `--theme <name>` (`SWARM_THEME`) and `--themes-dir <dir>` (`SWARM_THEMES_DIR`), or configure colors inline in `config.toml`. Both `swarm` `.toml` themes and `btop` `.theme` files are supported (searched in `--themes-dir`, `$XDG_CONFIG_HOME/swarm/themes`, `~/.config/swarm/themes`, and `/etc/swarm/themes`).
+You can select a theme file via `--theme <name>` (`PSPSPS_THEME`) and `--themes-dir <dir>` (`PSPSPS_THEMES_DIR`), or configure colors inline in `config.toml`. Both `pspsps` `.toml` themes and `btop` `.theme` files are supported (searched in `--themes-dir`, `$XDG_CONFIG_HOME/pspsps/themes`, `~/.config/pspsps/themes`, and `/etc/pspsps/themes`).
 
 ```toml
 theme = "ansi" # or "mono", a theme name, or a direct file path

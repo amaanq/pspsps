@@ -610,8 +610,8 @@ mod tests {
             cpu_tenths: 125,
             rss_bytes:  20_480 * 1024,
             vsz_bytes:  102_400 * 1024,
-            comm:       String::from("swarm"),
-            cmd:        String::from("/usr/local/bin/swarm --probe"),
+            comm:       String::from("pspsps"),
+            cmd:        String::from("/usr/local/bin/pspsps --probe"),
          }],
       }
    }

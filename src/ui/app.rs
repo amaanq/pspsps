@@ -929,7 +929,7 @@ impl<'mgr> App<'mgr> {
       } else {
          "ssh"
       };
-      let _ = writeln!(io::stderr(), "[swarm] opening {label} on {name}...");
+      let _ = writeln!(io::stderr(), "[pspsps] opening {label} on {name}...");
       let status = spawn_interactive_shell(is_local, transport, &target, &ssh_args);
 
       *terminal = ratatui::init();

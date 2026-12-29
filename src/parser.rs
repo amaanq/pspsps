@@ -1271,13 +1271,13 @@ mod tests {
    #[test]
    fn parse_ps_line_handles_linux_and_darwin_formats() {
       let linux =
-         "  42     1 amaanq           Sl     8  12.5  20480  102400 01:23 /usr/bin/swarm --qsh";
+         "  42     1 amaanq           Sl     8  12.5  20480  102400 01:23 /usr/bin/pspsps --qsh";
       let proc_linux = parse_ps_line(linux).unwrap();
       assert_eq!(proc_linux.pid, 42);
       assert_eq!(proc_linux.threads, 8);
       assert_eq!(proc_linux.cpu_tenths, 125);
       assert_eq!(proc_linux.rss_bytes, 20_480 * 1024);
-      assert_eq!(proc_linux.comm, "swarm");
+      assert_eq!(proc_linux.comm, "pspsps");
 
       let darwin = "  99     1 root             Ss   3.4  1024   4096 10:00 /sbin/launchd";
       let proc_darwin = parse_ps_line(darwin).unwrap();

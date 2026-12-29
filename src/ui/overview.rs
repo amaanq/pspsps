@@ -191,7 +191,7 @@ fn render_summary_bar(frame: &mut Frame, area: Rect, view: &mut OverviewView<'_>
       palette.muted
    };
    let mut left = vec![
-      bold_span(" swarm ", palette.accent),
+      bold_span(" pspsps ", palette.accent),
       fg_span("\u{2502} ", palette.divider),
       fg_span(format!("\u{25cf} {} up", summary.online), palette.status_ok),
    ];

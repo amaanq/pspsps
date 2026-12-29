@@ -21,7 +21,7 @@
       packages = eachSystem (
         pkgs:
         let
-          packageName = "swarm";
+          packageName = "pspsps";
           inherit (pkgs.stdenv.hostPlatform) system;
           rustPlatform =
             if hasFenix system then
@@ -33,7 +33,7 @@
               }
             else
               pkgs.rustPlatform;
-          mkSwarm =
+          mkPspsps =
             {
               buildFeatures ? [ ],
             }:
@@ -61,7 +61,7 @@
 
               meta = {
                 description = "Native multi-host system monitor over SSH";
-                homepage = "https://github.com/amaanq/swarm";
+                homepage = "https://github.com/amaanq/pspsps";
                 license = lib.licenses.mit;
                 maintainers = [ lib.maintainers.amaanq ];
                 mainProgram = packageName;
@@ -69,9 +69,9 @@
             };
         in
         {
-          swarm = mkSwarm { };
-          swarm-quicsh = mkSwarm { buildFeatures = [ "quicsh" ]; };
-          default = self.packages.${system}.swarm;
+          pspsps = mkPspsps { };
+          pspsps-quicsh = mkPspsps { buildFeatures = [ "quicsh" ]; };
+          default = self.packages.${system}.pspsps;
         }
       );
 

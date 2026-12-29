@@ -892,6 +892,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "pspsps"
+version = "0.2.0"
+dependencies = [
+ "crossterm",
+ "flub",
+ "libc",
+ "pound",
+ "quicsh",
+ "ratatui",
+]
+
+[[package]]
 name = "quicsh"
 version = "0.1.0"
 source = "git+https://github.com/amaanq/quicsh#f8ba389674bdc62670dfd3c40a123368dde6977f"
@@ -1369,18 +1381,6 @@ name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
-
-[[package]]
-name = "swarm"
-version = "0.2.0"
-dependencies = [
- "crossterm",
- "flub",
- "libc",
- "pound",
- "quicsh",
- "ratatui",
-]
 
 [[package]]
 name = "syn"

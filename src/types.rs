@@ -219,7 +219,7 @@ pub enum RawCpuSample {
       cores: Vec<RawCpuTicks>,
    },
    /// Pre-computed aggregate percentages in tenths of a percent (shell fallback
-   /// on Darwin hosts without `swarm --probe`).
+   /// on Darwin hosts without `pspsps --probe`).
    Percent {
       user_tenths:   u16,
       system_tenths: u16,

@@ -12,7 +12,7 @@ use crossterm::{
    execute,
 };
 use pound::Parse as _;
-use swarm::{
+use pspsps::{
    config::{
       AppConfig,
       Cli,
@@ -32,7 +32,7 @@ fn main() -> ExitCode {
    match run(&cli) {
       Ok(()) => ExitCode::SUCCESS,
       Err(err) => {
-         let _ = writeln!(io::stderr(), "swarm: {}", Chain(&err));
+         let _ = writeln!(io::stderr(), "pspsps: {}", Chain(&err));
          ExitCode::FAILURE
       },
    }
