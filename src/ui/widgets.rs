@@ -33,6 +33,7 @@ use crate::{
       format::{
          format_bytes_short,
          format_tenths_u32,
+         ratio_tenths,
          spark_cell_char,
       },
       theme::{
@@ -254,59 +255,68 @@ pub fn interval_pill_spans(
    }
 }
 
+pub struct ProcRowContext<'ctx> {
+   pub host_name:       Option<&'ctx str>,
+   pub prefix:          &'ctx str,
+   pub cpu_divisor:     u32,
+   pub mem_total_bytes: u64,
+   pub wide:            bool,
+   pub selected:        bool,
+}
+
 pub fn proc_row_widget(
-   host_name: Option<&str>,
    raw_proc: &RawProc,
-   prefix: &str,
-   cpu_divisor: u32,
-   wide: bool,
-   selected: bool,
+   ctx: &ProcRowContext<'_>,
    palette: &Theme,
 ) -> Row<'static> {
-   let program = if prefix.is_empty() {
+   let program = if ctx.prefix.is_empty() {
       raw_proc.comm.clone()
    } else {
-      format!("{prefix}{}", raw_proc.comm)
+      format!("{}{}", ctx.prefix, raw_proc.comm)
    };
-   let div = cpu_divisor.max(1);
+   let div = ctx.cpu_divisor.max(1);
    let cpu_tenths = (raw_proc.cpu_tenths + div / 2) / div;
    let active = cpu_tenths > 0 || raw_proc.cpu_tenths > 0;
    let sel = palette.selected_row();
-   let pick = |on: Style, off: Style| if active { on } else { off };
-   let styles = if selected {
+   let styles = if ctx.selected {
       [sel; 7]
    } else {
-      let clamped = u16::try_from(cpu_tenths.min(1000)).unwrap_or(1000);
+      let cpu_clamped = u16::try_from(cpu_tenths.min(1000)).unwrap_or(1000);
+      let mem_tenths = ratio_tenths(raw_proc.rss_bytes, ctx.mem_total_bytes);
+      let fg = theme::foreground(palette.fg);
       let muted = theme::foreground(palette.muted);
+      let proc_cpu = palette.proc_color(cpu_clamped);
       let prog = if cpu_tenths >= 100 {
-         theme::bold(palette.fg)
+         theme::bold(proc_cpu)
       } else {
-         pick(
-            theme::foreground(palette.fg),
-            theme::foreground(palette.subtle),
-         )
+         theme::foreground(proc_cpu)
       };
       [
-         pick(theme::bold(palette.accent), muted),
-         pick(theme::foreground(palette.subtle), muted),
+         if active {
+            theme::bold(palette.accent)
+         } else {
+            muted
+         },
+         fg,
          prog,
-         pick(
-            theme::foreground(palette.subtle),
-            theme::dimmed(palette.muted),
-         ),
-         muted,
-         pick(theme::foreground(palette.accent), muted),
-         pick(theme::foreground(palette.pct_color(clamped)), muted),
+         fg,
+         theme::foreground(palette.proc.start),
+         theme::foreground(palette.proc_color(mem_tenths)),
+         if active {
+            theme::foreground(proc_cpu)
+         } else {
+            muted
+         },
       ]
    };
 
    let mut cells = Vec::with_capacity(8);
-   if let Some(host) = host_name {
+   if let Some(host) = ctx.host_name {
       cells.push(cell_left(host, styles[0]));
    }
    cells.push(cell_right(raw_proc.pid.to_string(), styles[1]));
    cells.push(cell_left(program, styles[2]));
-   if wide {
+   if ctx.wide {
       cells.push(cell_left(raw_proc.cmd.clone(), styles[3]));
       cells.push(cell_right(raw_proc.threads.to_string(), styles[4]));
       cells.push(cell_left(raw_proc.user.clone(), styles[1]));
@@ -318,7 +328,7 @@ pub fn proc_row_widget(
    cells.push(cell_right(format_tenths_u32(cpu_tenths), styles[6]));
 
    let row = Row::new(cells);
-   if selected { row.style(sel) } else { row }
+   if ctx.selected { row.style(sel) } else { row }
 }
 
 #[must_use]

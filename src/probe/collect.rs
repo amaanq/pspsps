@@ -211,8 +211,10 @@ pub fn cwd_probe_command(os_kind: OsKind, pid: u32) -> String {
          format!(
             "PSPSPS_BIN=$(command -v pspsps 2>/dev/null || ([ -x \
              /run/current-system/sw/bin/pspsps ] && echo /run/current-system/sw/bin/pspsps)); if \
-             [ -n \"$PSPSPS_BIN\" ]; then exec \"$PSPSPS_BIN\" --probe-cwd {pid}; fi; lsof -a -d \
-             cwd -Fn -p {pid} 2>/dev/null | sed -n 's/^n//p' | head -n 1"
+             [ -n \"$PSPSPS_BIN\" ]; then if [ \"$(id -u)\" -ne 0 ] && sudo -n -l \"$PSPSPS_BIN\" \
+             --probe-cwd {pid} >/dev/null 2>&1; then exec sudo -n \"$PSPSPS_BIN\" --probe-cwd \
+             {pid}; fi; exec \"$PSPSPS_BIN\" --probe-cwd {pid}; fi; lsof -a -d cwd -Fn -p {pid} \
+             2>/dev/null | sed -n 's/^n//p' | head -n 1"
          )
       },
    }
@@ -228,6 +230,9 @@ fn format_sleep_command(interval_ms: u64) -> String {
 
 const SCRIPT_TEMPLATE: &str = r#"PSPSPS_BIN=$(command -v pspsps 2>/dev/null || ([ -x /run/current-system/sw/bin/pspsps ] && echo /run/current-system/sw/bin/pspsps))
 if [ -n "$PSPSPS_BIN" ]; then
+   if [ "$(uname -s)" = "Darwin" ] && [ "$(id -u)" -ne 0 ] && sudo -n -l "$PSPSPS_BIN" --probe --interval-ms @PSPSPS_INTERVAL_MS@ >/dev/null 2>&1; then
+      exec sudo -n "$PSPSPS_BIN" --probe --interval-ms @PSPSPS_INTERVAL_MS@
+   fi
    exec "$PSPSPS_BIN" --probe --interval-ms @PSPSPS_INTERVAL_MS@
 fi
 OS=$(uname -s)

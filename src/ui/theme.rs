@@ -91,6 +91,7 @@ pub struct Theme {
    pub mem_free:     Gradient,
    pub net_rx:       Gradient,
    pub net_tx:       Gradient,
+   pub proc:         Gradient,
 }
 
 impl Default for Theme {
@@ -129,6 +130,7 @@ impl Theme {
          mem_free:     Gradient::new(Color::Gray, Color::Gray, Color::Gray),
          net_rx:       Gradient::new(Color::Blue, Color::Cyan, Color::Green),
          net_tx:       Gradient::new(Color::Magenta, Color::Magenta, Color::LightMagenta),
+         proc:         Gradient::new(Color::Cyan, Color::Yellow, Color::Red),
       }
    }
 
@@ -161,6 +163,7 @@ impl Theme {
          mem_free:     plain,
          net_rx:       plain,
          net_tx:       plain,
+         proc:         plain,
       }
    }
 
@@ -197,6 +200,11 @@ impl Theme {
    #[must_use]
    pub fn pct_color(&self, tenths: u16) -> Color {
       self.cpu.at_tenths(tenths)
+   }
+
+   #[must_use]
+   pub fn proc_color(&self, tenths: u16) -> Color {
+      self.proc.at_tenths(tenths)
    }
 
    #[must_use]
@@ -295,6 +303,9 @@ impl Theme {
          "net_tx_start" | "upload_start" => self.net_tx.start = color,
          "net_tx_mid" | "upload_mid" => self.net_tx.mid = color,
          "net_tx_end" | "upload_end" => self.net_tx.end = color,
+         "proc_start" | "process_start" => self.proc.start = color,
+         "proc_mid" | "process_mid" => self.proc.mid = color,
+         "proc_end" | "process_end" => self.proc.end = color,
          _ => return false,
       }
       true

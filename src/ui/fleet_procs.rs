@@ -8,7 +8,6 @@ use ratatui::{
       Layout,
       Rect,
    },
-   style::Modifier,
    text::Line,
    widgets::{
       Block,
@@ -37,6 +36,7 @@ use crate::{
          Theme,
       },
       widgets::{
+         ProcRowContext,
          bold_span,
          border_pills,
          fg_span,
@@ -272,7 +272,7 @@ fn render_table_box(frame: &mut Frame, area: Rect, view: &mut FleetProcView<'_>)
       Cell::from(Line::from("Mem:").alignment(Alignment::Right)),
       Cell::from(Line::from("Cpu%").alignment(Alignment::Right)),
    ])
-   .style(theme::foreground(palette.subtle).add_modifier(Modifier::BOLD));
+   .style(theme::bold(palette.fg));
 
    let selected = view.table_state.selected();
    let rows: Vec<Row<'static>> = view
@@ -281,14 +281,18 @@ fn render_table_box(frame: &mut Frame, area: Rect, view: &mut FleetProcView<'_>)
       .enumerate()
       .filter_map(|(row_idx, entry)| {
          let record = view.records.get(entry.host_id)?;
-         let raw_proc = record.metrics.snapshot()?.procs.get(entry.proc_index)?;
+         let snap = record.metrics.snapshot()?;
+         let raw_proc = snap.procs.get(entry.proc_index)?;
          Some(proc_row_widget(
-            Some(&record.spec.name),
             raw_proc,
-            "",
-            host_cpu_divisor(record, view.cpu_scale),
-            true,
-            selected == Some(row_idx),
+            &ProcRowContext {
+               host_name:       Some(&record.spec.name),
+               prefix:          "",
+               cpu_divisor:     host_cpu_divisor(record, view.cpu_scale),
+               mem_total_bytes: snap.mem.total_bytes,
+               wide:            true,
+               selected:        selected == Some(row_idx),
+            },
             palette,
          ))
       })

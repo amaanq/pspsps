@@ -6,10 +6,7 @@ use ratatui::{
       Layout,
       Rect,
    },
-   style::{
-      Color,
-      Modifier,
-   },
+   style::Color,
    text::{
       Line,
       Span,
@@ -60,6 +57,7 @@ use crate::{
          Theme,
       },
       widgets::{
+         ProcRowContext,
          bold_span,
          border_pills,
          fg_span,
@@ -1099,6 +1097,7 @@ fn render_proc_table(
    let cpu_divisor = view
       .proc_cpu_scale
       .divisor(view.record.metrics.info().map_or(1, |info| info.cpu_cores));
+   let mem_total_bytes = snapshot.mem.total_bytes;
    let rows: Vec<Row<'static>> = view
       .proc_rows
       .iter()
@@ -1106,21 +1105,22 @@ fn render_proc_table(
       .filter_map(|(row_idx, proc_row)| {
          let raw_proc = snapshot.procs.get(proc_row.proc_index)?;
          Some(proc_row_widget(
-            None,
             raw_proc,
-            &proc_row.prefix,
-            cpu_divisor,
-            wide,
-            selected_idx == Some(row_idx),
+            &ProcRowContext {
+               host_name: None,
+               prefix: &proc_row.prefix,
+               cpu_divisor,
+               mem_total_bytes,
+               wide,
+               selected: selected_idx == Some(row_idx),
+            },
             palette,
          ))
       })
       .collect();
 
    let table = Table::new(rows, widths)
-      .header(
-         Row::new(headers).style(theme::foreground(palette.subtle).add_modifier(Modifier::BOLD)),
-      )
+      .header(Row::new(headers).style(theme::bold(palette.fg)))
       .row_highlight_style(palette.selected_row())
       .highlight_symbol(Line::from(bold_span("\u{25b8} ", palette.accent)))
       .highlight_spacing(HighlightSpacing::Always)
