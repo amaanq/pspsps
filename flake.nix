@@ -61,12 +61,7 @@
               src = pkgSrc;
               inherit buildFeatures;
 
-              cargoLock = {
-                lockFile = ./Cargo.lock;
-                outputHashes = {
-                  "quicsh-0.1.0" = "sha256-39SGXf4yIJvg7tcpnWUb07cyQNnUqtZSCXx+4en5nH8=";
-                };
-              };
+              cargoLock.lockFile = ./Cargo.lock;
 
               nativeBuildInputs = lib.optionals (hasWild pkgs.stdenv.hostPlatform) [
                 pkgs.clang
