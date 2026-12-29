@@ -1,10 +1,14 @@
 use std::{
+   cmp::Ordering,
    collections::HashMap,
-   fs,
+   fs::{
+      self,
+      File,
+   },
    hash::BuildHasher,
    mem,
+   os::unix::fs::FileExt as _,
    path::Path,
-   process::Command,
    sync::{
       Mutex,
       OnceLock,
@@ -1022,22 +1026,242 @@ fn lookup_pci_ids(vendor_id: &str, device_id: &str) -> Option<String> {
    None
 }
 
+const HWDB_SIGNATURE: &[u8; 8] = b"KSLPHHRH";
+const HWDB_HEADER_LEN: usize = 80;
+const HWDB_NODE_MIN_SIZE: u64 = 24;
+const HWDB_ENTRY_MIN_SIZE: u64 = 16;
+const HWDB_PATHS: [&str; 3] = [
+   "/etc/udev/hwdb.bin",
+   "/usr/lib/udev/hwdb.bin",
+   "/lib/udev/hwdb.bin",
+];
+
+struct HwdbHeader {
+   node_size:        u64,
+   child_entry_size: u64,
+   value_entry_size: u64,
+   nodes_root_off:   u64,
+}
+
+trait HwdbReader {
+   fn read_chunk(&self, offset: u64, buf: &mut [u8]) -> Option<usize>;
+}
+
+impl HwdbReader for File {
+   fn read_chunk(&self, offset: u64, buf: &mut [u8]) -> Option<usize> {
+      self.read_at(buf, offset).ok()
+   }
+}
+
+fn read_hwdb_exact<R>(reader: &R, mut offset: u64, mut buf: &mut [u8]) -> Option<()>
+where
+   R: HwdbReader,
+{
+   while !buf.is_empty() {
+      let read = reader.read_chunk(offset, buf)?;
+      if read == 0 {
+         return None;
+      }
+      offset = offset.checked_add(u64::try_from(read).ok()?)?;
+      buf = buf.get_mut(read..)?;
+   }
+   Some(())
+}
+
+#[expect(
+   clippy::little_endian_bytes,
+   reason = "systemd hwdb.bin stores little-endian integers"
+)]
+fn read_le_u64(bytes: &[u8], start: usize) -> Option<u64> {
+   let end = start.checked_add(8)?;
+   let arr: [u8; 8] = bytes.get(start..end)?.try_into().ok()?;
+   Some(u64::from_le_bytes(arr))
+}
+
+fn read_hwdb_cstr<R>(reader: &R, mut offset: u64) -> Option<String>
+where
+   R: HwdbReader,
+{
+   const MAX_LEN: usize = 512;
+   let mut out = Vec::new();
+   let mut chunk = [0_u8; 64];
+   while out.len() < MAX_LEN {
+      let read = reader.read_chunk(offset, &mut chunk)?;
+      if read == 0 {
+         return None;
+      }
+      let slice = chunk.get(..read)?;
+      if let Some(nul_pos) = slice.iter().position(|&byte| byte == 0) {
+         out.extend_from_slice(slice.get(..nul_pos)?);
+         return String::from_utf8(out).ok();
+      }
+      out.extend_from_slice(slice);
+      offset = offset.checked_add(u64::try_from(read).ok()?)?;
+   }
+   None
+}
+
+fn parse_hwdb_header<R>(reader: &R) -> Option<HwdbHeader>
+where
+   R: HwdbReader,
+{
+   let mut buf = [0_u8; HWDB_HEADER_LEN];
+   read_hwdb_exact(reader, 0, &mut buf)?;
+   if buf.get(..8) != Some(HWDB_SIGNATURE.as_slice()) {
+      return None;
+   }
+   let node_size = read_le_u64(&buf, 32)?;
+   let child_entry_size = read_le_u64(&buf, 40)?;
+   let value_entry_size = read_le_u64(&buf, 48)?;
+   let nodes_root_off = read_le_u64(&buf, 56)?;
+   if node_size < HWDB_NODE_MIN_SIZE
+      || child_entry_size < HWDB_ENTRY_MIN_SIZE
+      || value_entry_size < HWDB_ENTRY_MIN_SIZE
+   {
+      return None;
+   }
+   Some(HwdbHeader {
+      node_size,
+      child_entry_size,
+      value_entry_size,
+      nodes_root_off,
+   })
+}
+
+fn read_hwdb_node<R>(reader: &R, offset: u64) -> Option<(u64, u8, u64)>
+where
+   R: HwdbReader,
+{
+   let mut buf = [0_u8; 24];
+   read_hwdb_exact(reader, offset, &mut buf)?;
+   let prefix_off = read_le_u64(&buf, 0)?;
+   let children_count = *buf.get(8)?;
+   let values_count = read_le_u64(&buf, 16)?;
+   Some((prefix_off, children_count, values_count))
+}
+
+fn find_hwdb_child<R>(
+   reader: &R,
+   children_off: u64,
+   children_count: u8,
+   child_entry_size: u64,
+   target: u8,
+) -> Option<u64>
+where
+   R: HwdbReader,
+{
+   let mut low = 0_u16;
+   let mut high = u16::from(children_count);
+   let mut entry = [0_u8; 16];
+   while low < high {
+      let mid = low + (high - low) / 2;
+      let off = children_off.checked_add(u64::from(mid).checked_mul(child_entry_size)?)?;
+      read_hwdb_exact(reader, off, &mut entry)?;
+      let edge = *entry.first()?;
+      match edge.cmp(&target) {
+         Ordering::Equal => return read_le_u64(&entry, 8),
+         Ordering::Less => low = mid + 1,
+         Ordering::Greater => high = mid,
+      }
+   }
+   None
+}
+
+fn find_hwdb_model<R>(
+   reader: &R,
+   values_off: u64,
+   values_count: u64,
+   value_entry_size: u64,
+) -> Option<String>
+where
+   R: HwdbReader,
+{
+   let mut entry = [0_u8; 16];
+   for idx in 0..values_count.min(256) {
+      let off = values_off.checked_add(idx.checked_mul(value_entry_size)?)?;
+      read_hwdb_exact(reader, off, &mut entry)?;
+      let key_off = read_le_u64(&entry, 0)?;
+      if read_hwdb_cstr(reader, key_off)?.trim_start() == "ID_MODEL_FROM_DATABASE" {
+         let val_off = read_le_u64(&entry, 8)?;
+         return clean_pci_desc(&read_hwdb_cstr(reader, val_off)?);
+      }
+   }
+   None
+}
+
+fn lookup_hwdb_modalias<R>(reader: &R, modalias: &str) -> Option<String>
+where
+   R: HwdbReader,
+{
+   let hdr = parse_hwdb_header(reader)?;
+   let mut node_off = hdr.nodes_root_off;
+   let mut pos = 0_usize;
+
+   for _ in 0..=modalias.len() {
+      let (prefix_off, children_count, values_count) = read_hwdb_node(reader, node_off)?;
+      let prefix = read_hwdb_cstr(reader, prefix_off)?;
+      let children_off = node_off.checked_add(hdr.node_size)?;
+      let values_off =
+         children_off.checked_add(u64::from(children_count).checked_mul(hdr.child_entry_size)?)?;
+
+      if let Some(before_star) = prefix.strip_suffix('*') {
+         if !before_star.contains('*') && modalias.get(pos..) == Some(before_star) {
+            return find_hwdb_model(reader, values_off, values_count, hdr.value_entry_size);
+         }
+         return None;
+      }
+      if !modalias
+         .get(pos..)
+         .is_some_and(|rest| rest.starts_with(&prefix))
+      {
+         return None;
+      }
+      pos = pos.checked_add(prefix.len())?;
+
+      if pos == modalias.len() {
+         if let Some(star_off) = find_hwdb_child(
+            reader,
+            children_off,
+            children_count,
+            hdr.child_entry_size,
+            b'*',
+         ) {
+            let (star_prefix_off, star_children, star_values) = read_hwdb_node(reader, star_off)?;
+            if read_hwdb_cstr(reader, star_prefix_off)?.is_empty() {
+               let star_vals_off = star_off
+                  .checked_add(hdr.node_size)?
+                  .checked_add(u64::from(star_children).checked_mul(hdr.child_entry_size)?)?;
+               if let Some(model) =
+                  find_hwdb_model(reader, star_vals_off, star_values, hdr.value_entry_size)
+               {
+                  return Some(model);
+               }
+            }
+         }
+         return find_hwdb_model(reader, values_off, values_count, hdr.value_entry_size);
+      }
+
+      let want = *modalias.as_bytes().get(pos)?;
+      node_off = find_hwdb_child(
+         reader,
+         children_off,
+         children_count,
+         hdr.child_entry_size,
+         want,
+      )?;
+      pos = pos.checked_add(1)?;
+   }
+   None
+}
+
 fn lookup_systemd_hwdb(vendor_id: &str, device_id: &str) -> Option<String> {
    let vendor = u32::from_str_radix(vendor_id, 16).ok()?;
    let device = u32::from_str_radix(device_id, 16).ok()?;
    let modalias = format!("pci:v{vendor:08X}d{device:08X}");
-   let output = Command::new("systemd-hwdb")
-      .args(["query", &modalias])
-      .output()
-      .ok()?;
-   if !output.status.success() {
-      return None;
-   }
-   String::from_utf8(output.stdout)
-      .ok()?
-      .lines()
-      .find_map(|line| line.strip_prefix("ID_MODEL_FROM_DATABASE="))
-      .and_then(clean_pci_desc)
+   let file = HWDB_PATHS
+      .into_iter()
+      .find_map(|path| File::open(path).ok())?;
+   lookup_hwdb_modalias(&file, &modalias)
 }
 
 #[must_use]
@@ -1181,5 +1405,85 @@ mod tests {
       assert_eq!(proc_darwin.threads, 1);
       assert_eq!(proc_darwin.cpu_tenths, 34);
       assert_eq!(proc_darwin.comm, "launchd");
+   }
+
+   impl HwdbReader for Vec<u8> {
+      fn read_chunk(&self, offset: u64, buf: &mut [u8]) -> Option<usize> {
+         let start = usize::try_from(offset).ok()?;
+         let avail = self.get(start..)?;
+         let count = avail.len().min(buf.len());
+         buf[..count].copy_from_slice(&avail[..count]);
+         Some(count)
+      }
+   }
+
+   #[test]
+   #[expect(
+      clippy::little_endian_bytes,
+      reason = "systemd hwdb.bin stores little-endian integers"
+   )]
+   fn hwdb_binary_trie_resolves_prefix_and_child_wildcards() {
+      let mut buf = vec![0_u8; HWDB_HEADER_LEN];
+      let push_str = |out: &mut Vec<u8>, text: &str| -> u64 {
+         let off = u64::try_from(out.len()).unwrap();
+         out.extend_from_slice(text.as_bytes());
+         out.push(0);
+         off
+      };
+      let s_empty = push_str(&mut buf, "");
+      let s_root = push_str(&mut buf, "pci:v00001002d0000");
+      let navi_suffix = push_str(&mut buf, "550");
+      let raphael_suffix = push_str(&mut buf, "64E*");
+      let key_off = push_str(&mut buf, " ID_MODEL_FROM_DATABASE");
+      let navi_val = push_str(&mut buf, "Navi 48 [Radeon RX 9070]");
+      let raphael_val = push_str(&mut buf, "Raphael [Radeon 610M]");
+
+      let push_node =
+         |out: &mut Vec<u8>, prefix: u64, children: &[(u8, u64)], vals: &[(u64, u64)]| {
+            let off = u64::try_from(out.len()).unwrap();
+            out.extend_from_slice(&prefix.to_le_bytes());
+            out.push(u8::try_from(children.len()).unwrap());
+            out.extend_from_slice(&[0_u8; 7]);
+            out.extend_from_slice(&u64::try_from(vals.len()).unwrap().to_le_bytes());
+            for &(ch, coff) in children {
+               out.push(ch);
+               out.extend_from_slice(&[0_u8; 7]);
+               out.extend_from_slice(&coff.to_le_bytes());
+            }
+            for &(koff, voff) in vals {
+               out.extend_from_slice(&koff.to_le_bytes());
+               out.extend_from_slice(&voff.to_le_bytes());
+            }
+            off
+         };
+
+      let star_leaf = push_node(&mut buf, s_empty, &[], &[(key_off, navi_val)]);
+      let navi_node = push_node(&mut buf, navi_suffix, &[(b'*', star_leaf)], &[]);
+      let raphael_node = push_node(&mut buf, raphael_suffix, &[], &[(key_off, raphael_val)]);
+      let root_off = push_node(
+         &mut buf,
+         s_root,
+         &[(b'1', raphael_node), (b'7', navi_node)],
+         &[],
+      );
+
+      let file_size = u64::try_from(buf.len()).unwrap();
+      buf[0..8].copy_from_slice(HWDB_SIGNATURE);
+      buf[16..24].copy_from_slice(&file_size.to_le_bytes());
+      buf[24..32].copy_from_slice(&u64::try_from(HWDB_HEADER_LEN).unwrap().to_le_bytes());
+      buf[32..40].copy_from_slice(&HWDB_NODE_MIN_SIZE.to_le_bytes());
+      buf[40..48].copy_from_slice(&HWDB_ENTRY_MIN_SIZE.to_le_bytes());
+      buf[48..56].copy_from_slice(&HWDB_ENTRY_MIN_SIZE.to_le_bytes());
+      buf[56..64].copy_from_slice(&root_off.to_le_bytes());
+
+      assert_eq!(
+         lookup_hwdb_modalias(&buf, "pci:v00001002d00007550").as_deref(),
+         Some("Radeon RX 9070"),
+      );
+      assert_eq!(
+         lookup_hwdb_modalias(&buf, "pci:v00001002d0000164E").as_deref(),
+         Some("Radeon 610M"),
+      );
+      assert_eq!(lookup_hwdb_modalias(&buf, "pci:v00001002d00009999"), None,);
    }
 }
