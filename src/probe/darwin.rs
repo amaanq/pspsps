@@ -134,7 +134,9 @@ impl Drop for CfRef {
    fn drop(&mut self) {
       if !self.0.is_null() {
          // SAFETY: `self.0` is an owned non-null CoreFoundation reference.
-         unsafe { CFRelease(self.0) };
+         unsafe {
+            CFRelease(self.0);
+         }
       }
    }
 }
@@ -211,6 +213,7 @@ fn boot_time_epoch() -> Option<u64> {
    u64::try_from(tv.tv_sec).ok()
 }
 
+#[expect(clippy::unnecessary_wraps, reason = "matches linux probe signature")]
 pub fn collect_hello() -> Result<HostInfo> {
    let hostname = local_hostname().unwrap_or_else(|| String::from("localhost"));
    let cpu_model = sysctl_string(c"machdep.cpu.brand_string")
@@ -234,6 +237,7 @@ pub fn collect_hello() -> Result<HostInfo> {
    })
 }
 
+#[expect(clippy::unnecessary_wraps, reason = "matches linux probe signature")]
 pub fn collect_frame(seq: u64, interval_ms: u64, cache: &mut LocalProbeCache) -> Result<RawFrame> {
    let cpu = collect_cpu();
    let cpu_freq_khz = sysctl_val::<u64>(c"hw.cpufrequency")
@@ -272,6 +276,10 @@ pub fn collect_frame(seq: u64, interval_ms: u64, cache: &mut LocalProbeCache) ->
 }
 
 #[expect(unsafe_code, reason = "Mach host_processor_info per-core CPU ticks")]
+#[expect(
+   deprecated,
+   reason = "avoid extra mach2 crate for libSystem Mach calls"
+)]
 fn collect_cpu() -> Option<RawCpuSample> {
    let mut cpu_count: libc::natural_t = 0;
    let mut info_ptr: libc::processor_info_array_t = ptr::null_mut();
@@ -335,6 +343,10 @@ fn collect_cpu() -> Option<RawCpuSample> {
 }
 
 #[expect(unsafe_code, reason = "Mach host_statistics64 VM memory query")]
+#[expect(
+   deprecated,
+   reason = "avoid extra mach2 crate for libSystem Mach calls"
+)]
 fn collect_mem(mem_total: u64, page_size: u64) -> Option<RawMemSample> {
    let mut vm = MaybeUninit::<libc::vm_statistics64>::zeroed();
    let mut count = libc::HOST_VM_INFO64_COUNT;
@@ -403,7 +415,14 @@ fn collect_load() -> Option<RawLoadAvg> {
    reason = "BSD NET_RT_IFLIST2 64-bit interface counters via sysctl"
 )]
 fn collect_net() -> Vec<RawNetDev> {
-   let mut mib = [libc::CTL_NET, libc::PF_ROUTE, 0, 0, libc::NET_RT_IFLIST2, 0];
+   let mut mib = [
+      libc::CTL_NET,
+      libc::PF_ROUTE,
+      0_i32,
+      0_i32,
+      libc::NET_RT_IFLIST2,
+      0_i32,
+   ];
    let mut len = 0_usize;
    // SAFETY: queries required buffer size for routing interface table.
    let size_rc = unsafe {
@@ -439,8 +458,9 @@ fn collect_net() -> Vec<RawNetDev> {
    let mut devs = Vec::new();
    let mut offset = 0_usize;
    while offset + size_of::<libc::if_msghdr2>() <= buf.len() {
+      let hdr_ptr = buf[offset..].as_ptr().cast::<libc::if_msghdr2>();
       // SAFETY: bounds checked above; routing messages may be unaligned.
-      let hdr = unsafe { ptr::read_unaligned(buf.as_ptr().add(offset).cast::<libc::if_msghdr2>()) };
+      let hdr = unsafe { ptr::read_unaligned(hdr_ptr) };
       let msglen = usize::from(hdr.ifm_msglen);
       if msglen == 0 || offset + msglen > buf.len() {
          break;
@@ -529,6 +549,10 @@ fn collect_mounts() -> Vec<RawMount> {
 }
 
 #[expect(unsafe_code, reason = "Mach timebase ratio query via libc")]
+#[expect(
+   deprecated,
+   reason = "avoid extra mach2 crate for libSystem Mach calls"
+)]
 fn mach_timebase() -> (u64, u64) {
    static TIMEBASE: OnceLock<(u64, u64)> = OnceLock::new();
    *TIMEBASE.get_or_init(|| {
@@ -566,7 +590,7 @@ fn collect_procs(cache: &mut LocalProbeCache) -> Vec<RawProc> {
 
    let (tb_numer, tb_denom) = mach_timebase();
    let now = Instant::now();
-   let info_size = c_int::try_from(size_of::<libc::proc_taskallinfo>()).unwrap_or(0);
+   let info_size = c_int::try_from(size_of::<libc::proc_taskallinfo>()).unwrap_or(0_i32);
    let mut next_prev = HashMap::with_capacity(pid_count);
    let mut procs = Vec::with_capacity(pid_count);
 
@@ -680,6 +704,10 @@ fn read_proc_args(pid: libc::pid_t) -> Option<String> {
       return None;
    }
    buf.truncate(len);
+   #[expect(
+      clippy::host_endian_bytes,
+      reason = "KERN_PROCARGS2 returns host-endian argc"
+   )]
    let argc = c_int::from_ne_bytes(buf.get(..4)?.try_into().ok()?);
    if argc <= 0_i32 {
       return None;
@@ -691,8 +719,8 @@ fn read_proc_args(pid: libc::pid_t) -> Option<String> {
    while pos < buf.len() && buf[pos] == 0 {
       pos += 1;
    }
-   let mut args = Vec::new();
-   for _ in 0..argc {
+   let mut parts = Vec::new();
+   for _ in 0_i32..argc {
       if pos >= buf.len() {
          break;
       }
@@ -702,11 +730,11 @@ fn read_proc_args(pid: libc::pid_t) -> Option<String> {
       }
       let arg = String::from_utf8_lossy(&buf[start..pos]);
       if !arg.is_empty() {
-         args.push(arg.into_owned());
+         parts.push(arg.into_owned());
       }
       pos += 1;
    }
-   (!args.is_empty()).then(|| args.join(" "))
+   (!parts.is_empty()).then(|| parts.join(" "))
 }
 
 #[expect(unsafe_code, reason = "libproc PROC_PIDVNODEPATHINFO query via libc")]
@@ -925,8 +953,8 @@ fn collect_gpus() -> Vec<RawGpu> {
       let vram_used_bytes =
          cf_dict_u64(perf, c"In use system memory").or_else(|| cf_dict_u64(perf, c"vramUsedBytes"));
       let vram_total_bytes = cf_dict_u64(perf, c"Alloc system memory").or_else(|| {
-         cf_dict_u64(perf, c"vramFreeBytes")
-            .and_then(|free| vram_used_bytes.map(|used| used.saturating_add(free)))
+         let free = cf_dict_u64(perf, c"vramFreeBytes")?;
+         vram_used_bytes.map(|used| used.saturating_add(free))
       });
       gpus.push(RawGpu {
          index,
