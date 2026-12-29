@@ -831,3 +831,137 @@ pub fn build_proc_rows(
       build_flat_proc_rows(procs, sort_key, reversed, &needle)
    }
 }
+
+#[cfg(test)]
+mod tests {
+   use std::time::{
+      Duration,
+      Instant,
+   };
+
+   use super::*;
+   use crate::types::{
+      RawCpuSample,
+      RawCpuTicks,
+      RawNetDev,
+      RawSensor,
+   };
+
+   #[test]
+   fn select_cpu_temp_prefers_cpu_sensors_and_skips_nvme_fallback() {
+      let sensors = vec![
+         RawSensor {
+            chip:       String::from("nvme"),
+            label:      String::from("Composite"),
+            temp_milli: 100_000,
+         },
+         RawSensor {
+            chip:       String::from("apm_xgene"),
+            label:      String::from("SoC Temp"),
+            temp_milli: 85_000,
+         },
+         RawSensor {
+            chip:       String::from("apm_xgene"),
+            label:      String::from("SoC Temp"),
+            temp_milli: 89_000,
+         },
+      ];
+      assert_eq!(select_cpu_temp(&sensors), Some(89_000_i32));
+
+      let only_peripherals = vec![
+         RawSensor {
+            chip:       String::from("nvme"),
+            label:      String::from("Composite"),
+            temp_milli: 55_000,
+         },
+         RawSensor {
+            chip:       String::from("bnxt_en"),
+            label:      String::from("temp1"),
+            temp_milli: 62_000,
+         },
+      ];
+      assert_eq!(select_cpu_temp(&only_peripherals), None);
+   }
+
+   #[test]
+   fn host_metrics_computes_cpu_and_net_deltas_and_handles_wrap() {
+      let mut metrics = HostMetrics::new();
+      let start = Instant::now();
+      let make_frame = |seq, at, user, idle, rx_bytes| {
+         RawFrame {
+            seq,
+            received_at: at,
+            cpu: Some(RawCpuSample::Linux {
+               total: RawCpuTicks {
+                  user,
+                  idle,
+                  ..RawCpuTicks::default()
+               },
+               cores: Vec::new(),
+            }),
+            cpu_freq_khz: None,
+            mem: None,
+            load: None,
+            net: vec![RawNetDev {
+               name: String::from("eth0"),
+               rx_bytes,
+               tx_bytes: 0,
+               rx_packets: 0,
+               tx_packets: 0,
+            }],
+            disks: Vec::new(),
+            mounts: Vec::new(),
+            sensors: Vec::new(),
+            gpus: Vec::new(),
+            procs: Vec::new(),
+         }
+      };
+
+      metrics.ingest_frame(make_frame(1, start, 100, 900, 10_000));
+      metrics.ingest_frame(make_frame(
+         2,
+         start + Duration::from_secs(1),
+         150,
+         950,
+         12_000,
+      ));
+      let snap = metrics.snapshot().unwrap();
+      assert_eq!(snap.cpu_total.total_tenths, 500);
+      assert_eq!(snap.net_total_rx_bps, 2000);
+
+      // Counter drop / reset saturates cleanly to 0 instead of underflowing.
+      metrics.ingest_frame(make_frame(3, start + Duration::from_secs(2), 160, 990, 500));
+      assert_eq!(metrics.snapshot().unwrap().net_total_rx_bps, 0);
+   }
+
+   #[test]
+   fn build_proc_rows_keeps_ancestors_in_tree_filter() {
+      let make_proc = |pid, ppid, comm: &str, cpu_tenths| {
+         RawProc {
+            pid,
+            ppid,
+            user: String::from("root"),
+            state: 'S',
+            threads: 1,
+            cpu_tenths,
+            rss_bytes: 1024,
+            vsz_bytes: 2048,
+            comm: comm.to_owned(),
+            cmd: comm.to_owned(),
+         }
+      };
+      let procs = vec![
+         make_proc(1, 0, "systemd", 10),
+         make_proc(10, 1, "sshd", 5),
+         make_proc(20, 10, "cargo", 250),
+         make_proc(30, 1, "cron", 0),
+      ];
+      let flat = build_proc_rows(&procs, ProcSortKey::Cpu, false, "cargo", false);
+      assert_eq!(flat.len(), 1);
+      assert_eq!(procs[flat[0].proc_index].pid, 20);
+
+      let tree = build_proc_rows(&procs, ProcSortKey::Cpu, false, "cargo", true);
+      let pids: Vec<u32> = tree.iter().map(|row| procs[row.proc_index].pid).collect();
+      assert_eq!(pids, vec![1, 10, 20]);
+   }
+}

@@ -599,6 +599,10 @@ fn load_theme_file(path: &Path) -> Result<Theme> {
          cause,
       }
    })?;
+   parse_theme_content(path, &content)
+}
+
+fn parse_theme_content(path: &Path, content: &str) -> Result<Theme> {
    let mut resolved = Theme::ansi();
    for (index, raw_line) in content.lines().enumerate() {
       let line_num = index + 1;
@@ -923,4 +927,67 @@ fn wildcard_match(pattern: &str, name: &str) -> bool {
       pat_idx += 1;
    }
    pat_idx == pat.len()
+}
+
+#[cfg(test)]
+mod tests {
+   use std::path::Path;
+
+   use ratatui::style::Color;
+
+   use super::*;
+
+   #[test]
+   fn parse_config_handles_hashes_in_quotes_escapes_and_multiline_arrays() {
+      let toml = r##"
+interval_ms = 500 # trailing comment
+transport = "qsh"
+exclude = [
+   "cloud-#1", # comment after element
+   'bastion-\?',
+   "edge-\"node\"",
+]
+
+[theme]
+accent = "#ebbcba" # hash inside string must survive comment stripping
+
+[[hosts]]
+name = "derecho"
+transport = "ssh"
+hidden = true
+"##;
+      let cfg = parse_config(Path::new("config.toml"), toml).unwrap();
+      assert_eq!(cfg.interval_ms.unwrap().value, 500);
+      assert_eq!(cfg.exclude, vec![
+         "cloud-#1",
+         r"bastion-\?",
+         "edge-\"node\""
+      ]);
+      assert_eq!(cfg.theme_overrides.len(), 1);
+      assert_eq!(cfg.theme_overrides[0].value, "#ebbcba");
+      assert_eq!(cfg.hosts[0].spec.name, "derecho");
+      assert_eq!(cfg.hosts[0].spec.transport, TransportKind::Ssh);
+      assert!(cfg.hosts[0].spec.hidden);
+
+      let path = Path::new("config.toml");
+      let _ = parse_config(path, "interval_ms = \"fast\"").unwrap_err();
+      let _ = parse_config(path, "[[hosts]]\nhidden = true\n").unwrap_err();
+   }
+
+   #[test]
+   fn parse_theme_handles_btop_and_toml_quotes_and_rejects_malformed() {
+      let path = Path::new("custom.theme");
+      let theme = parse_theme_content(
+         path,
+         "theme[cpu_box]=\"#eb6f92\" # comment\ntheme[unknown_btop_key]=\"#ffffff\"\naccent = \
+          '#9ccfd8'\n",
+      )
+      .unwrap();
+      assert_eq!(theme.border_cpu, Color::Rgb(0xEB, 0x6F, 0x92));
+      assert_eq!(theme.accent, Color::Rgb(0x9C, 0xCF, 0xD8));
+
+      let _ = parse_theme_content(path, "accent = \"#9ccfd8").unwrap_err();
+      let _ = parse_theme_content(path, "accent = \"#9ccfd8\" trailing").unwrap_err();
+      let _ = parse_theme_content(path, "unknown_toml_key = \"#ffffff\"").unwrap_err();
+   }
 }

@@ -264,3 +264,28 @@ fn braille_rows(grid: &[Vec<bool>]) -> Vec<String> {
    }
    output
 }
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn format_bytes_short_rounds_and_promotes_threshold() {
+      assert_eq!(format_bytes_short(0), "0B");
+      assert_eq!(format_bytes_short(1536), "1.5K");
+      assert_eq!(format_bytes_short(1021 * MIB + 921 * KIB), "1022M");
+      assert_eq!(format_bytes_short(1023 * MIB + 900 * KIB), "1.0G");
+   }
+
+   #[test]
+   fn braille_spark_keeps_continuous_baseline_and_scales_quartiles() {
+      let spark = braille_spark_str(&[0, 1000], 1000, 2);
+      let chars: Vec<char> = spark.chars().collect();
+      assert_eq!(chars.len(), 2);
+      // First cell is zero-padded baseline (dots 7 + 8 = 0x28c0).
+      assert_eq!(chars[0], '\u{28c0}');
+      // Second cell has 0 on left (0x40) and full 4 dots on right (0xb8) =
+      // 0x28f8.
+      assert_eq!(chars[1], '\u{28f8}');
+   }
+}

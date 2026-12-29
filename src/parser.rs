@@ -1208,3 +1208,80 @@ pub fn parse_darwin_disk(text: &str) -> Vec<RawDiskDev> {
    }
    devices
 }
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+   use crate::types::OsKind;
+
+   #[test]
+   fn frame_decoder_carries_forward_omitted_sections() {
+      let mut dec = FrameDecoder::new();
+      let hello_lines = [
+         "@HELLO os=linux arch=x86_64 host=derecho cpus=4 mem_total=1000 page_size=4096 boot=10",
+         "@CPUINFO",
+         "model name\t: AMD Ryzen 9 9950X 16-Core Processor",
+         "@END_HELLO",
+      ];
+      let hello = hello_lines.into_iter().find_map(|line| dec.push_line(line));
+      assert!(matches!(
+         hello,
+         Some(DecodedMessage::Hello(ref info))
+            if info.os == OsKind::Linux && info.cpu_model == "AMD Ryzen 9 9950X"
+      ));
+
+      let frame1 = [
+         "@FRAME 1",
+         "@LOAD",
+         "1.25 0.50 0.25 1/100 123",
+         "@MOUNTS",
+         "Filesystem 1024-blocks Used Available Capacity Mounted on",
+         "/dev/nvme0n1p2 1000 400 600 40% /",
+         "@END 1",
+      ]
+      .into_iter()
+      .find_map(|line| dec.push_line(line));
+      assert!(matches!(
+         frame1,
+         Some(DecodedMessage::Frame(ref first)) if first.mounts.len() == 1
+      ));
+
+      let frame2 = ["@FRAME 2", "@LOAD", "2.00 1.00 0.50 2/100 124", "@END 2"]
+         .into_iter()
+         .find_map(|line| dec.push_line(line));
+      assert!(matches!(
+         frame2,
+         Some(DecodedMessage::Frame(ref second))
+            if second.mounts.len() == 1
+               && second.load.is_some_and(|load| load.one_hundredths == 200)
+      ));
+   }
+
+   #[test]
+   fn parse_disk_labels_filters_none_and_propagates_parent_meta() {
+      let tsv = "nvme0n1\tnone\tMicron 7450\nnvme0n1p1\toptane.1\t\nsda\tCruzer Glide\tSanDisk\n";
+      let map = parse_disk_labels_section(tsv);
+      assert_eq!(map["nvme0n1"].label.as_deref(), Some("optane.1"));
+      assert_eq!(map["nvme0n1"].model.as_deref(), Some("Micron 7450"));
+      assert_eq!(map["sda"].label.as_deref(), Some("Cruzer Glide"));
+   }
+
+   #[test]
+   fn parse_ps_line_handles_linux_and_darwin_formats() {
+      let linux =
+         "  42     1 amaanq           Sl     8  12.5  20480  102400 01:23 /usr/bin/swarm --qsh";
+      let proc_linux = parse_ps_line(linux).unwrap();
+      assert_eq!(proc_linux.pid, 42);
+      assert_eq!(proc_linux.threads, 8);
+      assert_eq!(proc_linux.cpu_tenths, 125);
+      assert_eq!(proc_linux.rss_bytes, 20_480 * 1024);
+      assert_eq!(proc_linux.comm, "swarm");
+
+      let darwin = "  99     1 root             Ss   3.4  1024   4096 10:00 /sbin/launchd";
+      let proc_darwin = parse_ps_line(darwin).unwrap();
+      assert_eq!(proc_darwin.pid, 99);
+      assert_eq!(proc_darwin.threads, 1);
+      assert_eq!(proc_darwin.cpu_tenths, 34);
+      assert_eq!(proc_darwin.comm, "launchd");
+   }
+}
