@@ -199,8 +199,10 @@ pub fn cwd_probe_command(os_kind: OsKind, pid: u32) -> String {
       OsKind::Linux => format!("readlink /proc/{pid}/cwd 2>/dev/null"),
       OsKind::Darwin => {
          format!(
-            "if command -v swarm >/dev/null 2>&1; then exec swarm --probe-cwd {pid}; fi; lsof -a \
-             -d cwd -Fn -p {pid} 2>/dev/null | sed -n 's/^n//p' | head -n 1"
+            "SWARM_BIN=$(command -v swarm 2>/dev/null || ([ -x /run/current-system/sw/bin/swarm ] \
+             && echo /run/current-system/sw/bin/swarm)); if [ -n \"$SWARM_BIN\" ]; then exec \
+             \"$SWARM_BIN\" --probe-cwd {pid}; fi; lsof -a -d cwd -Fn -p {pid} 2>/dev/null | sed \
+             -n 's/^n//p' | head -n 1"
          )
       },
    }
@@ -214,8 +216,9 @@ fn format_sleep_command(interval_ms: u64) -> String {
    format!("sleep {whole_seconds}.{fractional_ms:03} 2>/dev/null || sleep {fallback}")
 }
 
-const SCRIPT_TEMPLATE: &str = r#"if command -v swarm >/dev/null 2>&1; then
-   exec swarm --probe --interval-ms @SWARM_INTERVAL_MS@
+const SCRIPT_TEMPLATE: &str = r#"SWARM_BIN=$(command -v swarm 2>/dev/null || ([ -x /run/current-system/sw/bin/swarm ] && echo /run/current-system/sw/bin/swarm))
+if [ -n "$SWARM_BIN" ]; then
+   exec "$SWARM_BIN" --probe --interval-ms @SWARM_INTERVAL_MS@
 fi
 OS=$(uname -s)
 PROC_EVERY=@SWARM_PROC_EVERY@
