@@ -337,7 +337,7 @@ fn collect_cpu() -> Option<RawCpuSample> {
    let alloc_bytes = info_len.saturating_mul(size_of::<libc::integer_t>());
    let task_port = mach_task_self_port();
    // SAFETY: frees the VM allocation returned by `host_processor_info`.
-   let _ = unsafe { libc::vm_deallocate(task_port, info_ptr as libc::vm_address_t, alloc_bytes) };
+   let _ = unsafe { libc::vm_deallocate(task_port, info_ptr.addr(), alloc_bytes) };
 
    (!cores.is_empty()).then_some(RawCpuSample::Ticks { total, cores })
 }

@@ -31,8 +31,8 @@ impl Gradient {
    /// Smoothly RGB-interpolates when stops are `Color::Rgb`, and bands cleanly
    /// across stops when using terminal ANSI / indexed colors.
    #[must_use]
-   pub const fn at_percent(self, pct: usize) -> Color {
-      let clamped = if pct > 100 { 100 } else { pct };
+   pub fn at_percent(self, pct: usize) -> Color {
+      let clamped = pct.min(100);
       if clamped < 50 {
          interpolate_color(self.start, self.mid, clamped, 50)
       } else {
@@ -41,7 +41,7 @@ impl Gradient {
    }
 
    #[must_use]
-   pub const fn at_cell(self, index: usize, total: usize) -> Color {
+   pub fn at_cell(self, index: usize, total: usize) -> Color {
       if total <= 1 {
          return self.start;
       }
@@ -50,9 +50,8 @@ impl Gradient {
    }
 
    #[must_use]
-   pub const fn at_tenths(self, tenths: u16) -> Color {
-      let clamped = if tenths > 1000 { 1000 } else { tenths };
-      self.at_percent((clamped as usize) / 10)
+   pub fn at_tenths(self, tenths: u16) -> Color {
+      self.at_percent(usize::from(tenths.min(1000)) / 10)
    }
 }
 
@@ -196,25 +195,25 @@ impl Theme {
    }
 
    #[must_use]
-   pub const fn pct_color(&self, tenths: u16) -> Color {
+   pub fn pct_color(&self, tenths: u16) -> Color {
       self.cpu.at_tenths(tenths)
    }
 
    #[must_use]
-   pub const fn temp_color(&self, temp_milli: i32) -> Color {
+   pub fn temp_color(&self, temp_milli: i32) -> Color {
       if temp_milli <= 35_000_i32 {
          return self.temp.start;
       }
       if temp_milli >= 85_000_i32 {
          return self.temp.end;
       }
-      let span = (temp_milli - 35_000_i32).cast_unsigned() as usize;
+      let span = usize::try_from((temp_milli - 35_000_i32).cast_unsigned()).unwrap_or(usize::MAX);
       let pct = (span * 100) / 50_000;
       self.temp.at_percent(pct)
    }
 
    #[must_use]
-   pub const fn cpu_mirrored_color(&self, row_from_top: usize, total_rows: usize) -> Color {
+   pub fn cpu_mirrored_color(&self, row_from_top: usize, total_rows: usize) -> Color {
       if total_rows <= 2 {
          return self.cpu.start;
       }
@@ -226,7 +225,7 @@ impl Theme {
    }
 
    #[must_use]
-   pub const fn net_rx_color(&self, row_from_top: usize, total_rows: usize) -> Color {
+   pub fn net_rx_color(&self, row_from_top: usize, total_rows: usize) -> Color {
       if total_rows <= 1 {
          return self.net_rx.mid;
       }
@@ -236,7 +235,7 @@ impl Theme {
    }
 
    #[must_use]
-   pub const fn net_tx_color(&self, row_from_top: usize, total_rows: usize) -> Color {
+   pub fn net_tx_color(&self, row_from_top: usize, total_rows: usize) -> Color {
       if total_rows <= 1 {
          return self.net_tx.mid;
       }
@@ -360,18 +359,14 @@ pub const fn dimmed(color: Color) -> Style {
    Style::new().fg(color).add_modifier(Modifier::DIM)
 }
 
-#[expect(
-   clippy::cast_possible_truncation,
-   reason = "linear RGB channel interpolation clamped to u8"
-)]
-const fn lerp_channel(start: u8, end: u8, num: usize, den: usize) -> u8 {
+fn lerp_channel(start: u8, end: u8, num: usize, den: usize) -> u8 {
    if den == 0 {
       return start;
    }
-   let clamped = if num > den { den } else { num };
-   let diff = start.abs_diff(end) as usize;
+   let clamped = num.min(den);
+   let diff = usize::from(start.abs_diff(end));
    let step = (diff * clamped) / den;
-   let step_u8 = if step > 255 { 255 } else { step as u8 };
+   let step_u8 = u8::try_from(step).unwrap_or(u8::MAX);
    if end >= start {
       start.saturating_add(step_u8)
    } else {
@@ -379,7 +374,7 @@ const fn lerp_channel(start: u8, end: u8, num: usize, den: usize) -> u8 {
    }
 }
 
-const fn interpolate_color(start: Color, end: Color, num: usize, den: usize) -> Color {
+fn interpolate_color(start: Color, end: Color, num: usize, den: usize) -> Color {
    match (start, end) {
       (
          Color::Rgb(start_red, start_green, start_blue),

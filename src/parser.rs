@@ -520,9 +520,9 @@ pub fn parse_proc_stat(text: &str) -> Option<(RawCpuTicks, Vec<RawCpuTicks>)> {
    total.map(|ticks| (ticks, cores))
 }
 
-fn parse_cpu_ticks<'a, Iter>(mut fields: Iter) -> Option<RawCpuTicks>
+fn parse_cpu_ticks<'src, Iter>(mut fields: Iter) -> Option<RawCpuTicks>
 where
-   Iter: Iterator<Item = &'a str>,
+   Iter: Iterator<Item = &'src str>,
 {
    let mut next = || fields.next()?.parse::<u64>().ok();
    Some(RawCpuTicks {
@@ -1212,6 +1212,7 @@ pub fn parse_darwin_disk(text: &str) -> Vec<RawDiskDev> {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "test assertions")]
 mod tests {
    use super::*;
    use crate::types::OsKind;
@@ -1227,8 +1228,8 @@ mod tests {
       ];
       let hello = hello_lines.into_iter().find_map(|line| dec.push_line(line));
       assert!(matches!(
-         hello,
-         Some(DecodedMessage::Hello(ref info))
+         &hello,
+         Some(DecodedMessage::Hello(info))
             if info.os == OsKind::Linux && info.cpu_model == "AMD Ryzen 9 9950X"
       ));
 
@@ -1244,16 +1245,16 @@ mod tests {
       .into_iter()
       .find_map(|line| dec.push_line(line));
       assert!(matches!(
-         frame1,
-         Some(DecodedMessage::Frame(ref first)) if first.mounts.len() == 1
+         &frame1,
+         Some(DecodedMessage::Frame(first)) if first.mounts.len() == 1
       ));
 
       let frame2 = ["@FRAME 2", "@LOAD", "2.00 1.00 0.50 2/100 124", "@END 2"]
          .into_iter()
          .find_map(|line| dec.push_line(line));
       assert!(matches!(
-         frame2,
-         Some(DecodedMessage::Frame(ref second))
+         &frame2,
+         Some(DecodedMessage::Frame(second))
             if second.mounts.len() == 1
                && second.load.is_some_and(|load| load.one_hundredths == 200)
       ));

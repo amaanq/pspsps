@@ -368,9 +368,9 @@ impl<'mgr> App<'mgr> {
       };
       match event.kind {
          HostEventKind::StateChanged(state) => {
-            match state {
+            match &state {
                ConnectionState::Online => record.last_error = None,
-               ConnectionState::Offline(ref reason) => {
+               ConnectionState::Offline(reason) => {
                   record.last_error = Some(reason.clone());
                   record.rtt_micros = None;
                },
@@ -1365,18 +1365,18 @@ fn host_temp(record: &HostRecord) -> Option<i32> {
 fn render_help_overlay(frame: &mut Frame, area: Rect, palette: &Theme) {
    let pad_y = (100 - 72_u16) >> 1_u8;
    let pad_x = (100 - 60_u16) >> 1_u8;
-   let vertical = Layout::vertical([
+   let [_, middle, _] = Layout::vertical([
       Constraint::Percentage(pad_y),
       Constraint::Percentage(72),
       Constraint::Percentage(pad_y),
    ])
-   .split(area);
-   let popup = Layout::horizontal([
+   .areas(area);
+   let [_, popup, _] = Layout::horizontal([
       Constraint::Percentage(pad_x),
       Constraint::Percentage(60),
       Constraint::Percentage(pad_x),
    ])
-   .split(vertical[1])[1];
+   .areas(middle);
    frame.render_widget(Clear, popup);
    let block = rounded_block(palette.accent).title(" help ");
    frame.render_widget(Paragraph::new(help_lines(palette)).block(block), popup);
@@ -1441,6 +1441,11 @@ fn help_lines(palette: &Theme) -> Vec<Line<'static>> {
    .collect()
 }
 
+/// Runs the interactive terminal UI until the user quits.
+///
+/// # Errors
+/// Returns an error if terminal initialization, drawing, or input polling
+/// fails.
 pub fn run(
    app_config: AppConfig,
    manager: &FleetManager,

@@ -299,10 +299,7 @@ fn cpu_metrics(
    previous_cores: &[RawCpuTicks],
 ) -> (CpuBreakdown, Vec<u16>) {
    match sample {
-      Some(&RawCpuSample::Ticks {
-         ref total,
-         ref cores,
-      }) => {
+      Some(RawCpuSample::Ticks { total, cores }) => {
          let breakdown = scale_ticks(total, previous_total);
          let per_core: Vec<u16> = cores
             .iter()
@@ -833,6 +830,7 @@ pub fn build_proc_rows(
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "test assertions")]
 mod tests {
    use std::time::{
       Duration,

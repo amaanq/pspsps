@@ -35,6 +35,11 @@ use crate::{
    },
 };
 
+/// Prints the working directory of `pid` on stdout, if accessible.
+///
+/// # Errors
+/// Returns an error if writing to stdout fails with a non-`BrokenPipe` I/O
+/// error.
 pub fn run_probe_cwd(pid: u32) -> Result<()> {
    if let Some(cwd) = collect_local_proc_cwd(pid) {
       let mut out = io::stdout().lock();
@@ -50,6 +55,11 @@ pub fn run_probe_cwd(pid: u32) -> Result<()> {
    Ok(())
 }
 
+/// Runs the local telemetry probe loop, writing wire frames to stdout.
+///
+/// # Errors
+/// Returns an error if initial host metadata collection or stdout writing
+/// fails.
 pub fn run_probe_stdout(interval_ms: u64) -> Result<()> {
    let clamped = interval_ms.max(MIN_INTERVAL_MS);
    let period = Duration::from_millis(clamped);
@@ -111,6 +121,10 @@ impl EmitSchedule {
    }
 }
 
+/// Encodes a `@HELLO` wire message to `out`.
+///
+/// # Errors
+/// Returns an error if writing to `out` fails.
 pub fn write_hello<Writer>(out: &mut Writer, info: &HostInfo) -> io::Result<()>
 where
    Writer: Write,
@@ -131,6 +145,10 @@ where
    writeln!(out, "@END_HELLO")
 }
 
+/// Encodes a `@FRAME` wire message to `out`.
+///
+/// # Errors
+/// Returns an error if writing to `out` fails.
 pub fn write_frame<Writer>(
    out: &mut Writer,
    frame: &RawFrame,
@@ -140,13 +158,13 @@ where
    Writer: Write,
 {
    writeln!(out, "@FRAME {}", frame.seq)?;
-   if let Some(ref cpu) = frame.cpu {
+   if let Some(cpu) = &frame.cpu {
       write_cpu(out, cpu)?;
    }
    if let Some(khz) = frame.cpu_freq_khz {
       writeln!(out, "@CPUFREQ\n{khz}")?;
    }
-   if let Some(ref mem) = frame.mem {
+   if let Some(mem) = &frame.mem {
       write_mem(out, mem)?;
    }
    write_load(out, frame)?;
@@ -347,11 +365,8 @@ fn write_cpu<Writer>(out: &mut Writer, cpu: &RawCpuSample) -> io::Result<()>
 where
    Writer: Write,
 {
-   match *cpu {
-      RawCpuSample::Ticks {
-         ref total,
-         ref cores,
-      } => {
+   match cpu {
+      RawCpuSample::Ticks { total, cores } => {
          writeln!(out, "@STAT")?;
          write_tick_row(out, "cpu", total)?;
          for (idx, core) in cores.iter().enumerate() {
@@ -500,6 +515,7 @@ fn sanitize_line(raw: &str) -> String {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "test assertions")]
 mod tests {
    use std::time::Instant;
 
@@ -656,9 +672,9 @@ mod tests {
 
       let got_frame = decoded_frame.unwrap();
       assert!(matches!(
-         got_frame.cpu,
+         &got_frame.cpu,
          Some(RawCpuSample::Ticks {
-            ref cores,
+            cores,
             total: _total,
          }) if cores.len() == 2
       ));

@@ -73,7 +73,8 @@ pub fn average_u16(values: &[u16]) -> u16 {
       return 0;
    }
    let sum: u64 = values.iter().map(|val| u64::from(*val)).sum();
-   u16::try_from(sum / (values.len() as u64)).unwrap_or(u16::MAX)
+   let count = u64::try_from(values.len()).unwrap_or(u64::MAX);
+   u16::try_from(sum / count).unwrap_or(u16::MAX)
 }
 
 #[must_use]
@@ -207,8 +208,9 @@ pub fn render_braille_area(
          let filled_dots = if value == 0 {
             0
          } else {
-            let scaled = (u128::from(value) * (dot_rows as u128)) / u128::from(series.max_value);
-            usize::try_from(scaled.max(1).min(dot_rows as u128)).unwrap_or(dot_rows)
+            let dot_rows_u128 = u128::try_from(dot_rows).unwrap_or(u128::MAX);
+            let scaled = (u128::from(value) * dot_rows_u128) / u128::from(series.max_value);
+            usize::try_from(scaled.max(1).min(dot_rows_u128)).unwrap_or(dot_rows)
          };
          for step in 0..filled_dots {
             let row = if inverted { step } else { max_dot_row - step };

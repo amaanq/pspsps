@@ -18,6 +18,7 @@ use std::{
       mpsc::{
          self,
          Receiver,
+         RecvError,
          RecvTimeoutError,
          Sender,
          TryRecvError,
@@ -94,9 +95,9 @@ impl RemoteHandle {
 
    #[cfg(feature = "quicsh")]
    fn rtt_micros(&self) -> Option<u32> {
-      match *self {
+      match self {
          Self::Process(_) => None,
-         Self::Quic(ref client) => {
+         Self::Quic(client) => {
             client
                .rtt()
                .map(|dur| u32::try_from(dur.as_micros()).unwrap_or(u32::MAX))
@@ -136,7 +137,9 @@ impl<'worker> RemoteWorker<'worker> {
          spec,
          event_tx,
          stderr_buf: Arc::new(Mutex::new(String::new())),
-         jitter: Duration::from_millis((host_id.wrapping_mul(137) & 0x1FF) as u64),
+         jitter: Duration::from_millis(
+            u64::try_from(host_id.wrapping_mul(137) & 0x1FF).unwrap_or(0),
+         ),
          handle: None,
          reader_rx: None,
          active_transport: spec.transport,
@@ -405,7 +408,9 @@ fn run_local_host(
          let cmd = if online {
             cmd_rx.recv_timeout(interval)
          } else {
-            cmd_rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+            cmd_rx
+               .recv()
+               .map_err(|RecvError| RecvTimeoutError::Disconnected)
          };
          match cmd {
             Ok(HostCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => break 'outer,
@@ -451,7 +456,9 @@ fn run_remote_host(
       }
 
       let cmd = if worker.gave_up {
-         cmd_rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+         cmd_rx
+            .recv()
+            .map_err(|RecvError| RecvTimeoutError::Disconnected)
       } else {
          let timeout = if worker.handle.is_some() {
             POLL_INTERVAL
@@ -630,7 +637,7 @@ fn dispatch_cwd_fetch(
    os_kind: OsKind,
 ) {
    #[cfg(feature = "quicsh")]
-   if let Some(&RemoteHandle::Quic(ref client)) = handle {
+   if let Some(RemoteHandle::Quic(client)) = handle {
       spawn_quicsh_cwd_worker(client, host_id, event_tx.clone(), pid, os_kind);
       return;
    }

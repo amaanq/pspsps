@@ -117,12 +117,12 @@ pub struct DetailView<'view> {
 }
 
 pub fn render_detail(frame: &mut Frame, area: Rect, view: &mut DetailView<'_>) {
-   let chunks = Layout::vertical([
+   let [top_area, boxes_area, hint_area] = Layout::vertical([
       Constraint::Length(1),
       Constraint::Min(6),
       Constraint::Length(1),
    ])
-   .split(area);
+   .areas(area);
 
    *view.hitboxes = DetailHitboxes {
       box_toggles: [
@@ -134,15 +134,15 @@ pub fn render_detail(frame: &mut Frame, area: Rect, view: &mut DetailView<'_>) {
       ..DetailHitboxes::default()
    };
 
-   render_top_bar(frame, chunks[0], view);
-   render_boxes(frame, chunks[1], view);
+   render_top_bar(frame, top_area, view);
+   render_boxes(frame, boxes_area, view);
    let hint = if view.proc_filter_active {
       " type to filter  Enter apply  Esc cancel "
    } else {
       " Esc back  [/] host  1-4 boxes  n/N nic  ! shell  j/k scroll  \u{2190}/\u{2192} sort  S rev  t \
        tree  / filter  Enter inspect  +/- ms  ? help  q quit "
    };
-   render_hint_or_toast(frame, chunks[2], view.toast, hint, view.theme);
+   render_hint_or_toast(frame, hint_area, view.toast, hint, view.theme);
 }
 
 fn render_top_bar(frame: &mut Frame, area: Rect, view: &mut DetailView<'_>) {
@@ -212,9 +212,10 @@ fn render_top_bar(frame: &mut Frame, area: Rect, view: &mut DetailView<'_>) {
    let show_interval = area.width >= 76;
    let ms_len = u16::try_from(format!(" {}ms ", view.poll_interval_ms).len()).unwrap_or(0);
    let right_w = if show_interval { ms_len + 37 } else { 29 };
-   let cols = Layout::horizontal([Constraint::Min(10), Constraint::Length(right_w)]).split(area);
-   frame.render_widget(Paragraph::new(Line::from(left)), cols[0]);
-   render_top_toggles(frame, cols[1], view, show_interval);
+   let [left_area, toggles_area] =
+      Layout::horizontal([Constraint::Min(10), Constraint::Length(right_w)]).areas(area);
+   frame.render_widget(Paragraph::new(Line::from(left)), left_area);
+   render_top_toggles(frame, toggles_area, view, show_interval);
 }
 
 fn render_top_toggles(
@@ -270,10 +271,10 @@ fn render_boxes(frame: &mut Frame, area: Rect, view: &mut DetailView<'_>) {
                .unwrap_or(max_cpu_h)
                .clamp(10, max_cpu_h)
          });
-         let split =
-            Layout::vertical([Constraint::Length(desired_h), Constraint::Min(6)]).split(area);
-         render_cpu_box(frame, split[0], view.record, view.theme);
-         split[1]
+         let [cpu_area, rest_area] =
+            Layout::vertical([Constraint::Length(desired_h), Constraint::Min(6)]).areas(area);
+         render_cpu_box(frame, cpu_area, view.record, view.theme);
+         rest_area
       },
       (true, false) => {
          render_cpu_box(frame, area, view.record, view.theme);
@@ -285,10 +286,11 @@ fn render_boxes(frame: &mut Frame, area: Rect, view: &mut DetailView<'_>) {
 
    match (show_mem || show_net, show_proc) {
       (true, true) => {
-         let cols = Layout::horizontal([Constraint::Percentage(44), Constraint::Percentage(56)])
-            .split(bottom);
-         render_mem_net_column(frame, cols[0], view, show_mem, show_net);
-         render_proc_box(frame, cols[1], view);
+         let [left_col, proc_col] =
+            Layout::horizontal([Constraint::Percentage(44), Constraint::Percentage(56)])
+               .areas(bottom);
+         render_mem_net_column(frame, left_col, view, show_mem, show_net);
+         render_proc_box(frame, proc_col, view);
       },
       (true, false) => render_mem_net_column(frame, bottom, view, show_mem, show_net),
       (false, true) => render_proc_box(frame, bottom, view),
@@ -305,10 +307,10 @@ fn render_mem_net_column(
 ) {
    match (show_mem, show_net) {
       (true, true) => {
-         let rows =
-            Layout::vertical([Constraint::Percentage(54), Constraint::Percentage(46)]).split(area);
-         render_mem_box(frame, rows[0], view);
-         render_net_box(frame, rows[1], view);
+         let [mem_area, net_area] =
+            Layout::vertical([Constraint::Percentage(54), Constraint::Percentage(46)]).areas(area);
+         render_mem_box(frame, mem_area, view);
+         render_net_box(frame, net_area, view);
       },
       (true, false) => render_mem_box(frame, area, view),
       (false, true) => render_net_box(frame, area, view),
@@ -362,20 +364,20 @@ fn render_mem_box(frame: &mut Frame, area: Rect, view: &DetailView<'_>) {
    }
 
    if inner.width >= 48 {
-      let cols = Layout::horizontal([
+      let [mem_area, div_area, disks_area] = Layout::horizontal([
          Constraint::Percentage(48),
          Constraint::Length(1),
          Constraint::Percentage(52),
       ])
-      .split(inner);
-      render_mem_left(frame, cols[0], view.record, snapshot, palette);
-      render_vertical_divider(frame, cols[1], palette.divider);
-      render_disks_right(frame, cols[2], snapshot, palette);
+      .areas(inner);
+      render_mem_left(frame, mem_area, view.record, snapshot, palette);
+      render_vertical_divider(frame, div_area, palette.divider);
+      render_disks_right(frame, disks_area, snapshot, palette);
    } else {
-      let rows =
-         Layout::vertical([Constraint::Percentage(55), Constraint::Percentage(45)]).split(inner);
-      render_mem_left(frame, rows[0], view.record, snapshot, palette);
-      render_disks_right(frame, rows[1], snapshot, palette);
+      let [mem_area, disks_area] =
+         Layout::vertical([Constraint::Percentage(55), Constraint::Percentage(45)]).areas(inner);
+      render_mem_left(frame, mem_area, view.record, snapshot, palette);
+      render_disks_right(frame, disks_area, snapshot, palette);
    }
 }
 
@@ -772,19 +774,20 @@ fn render_net_box(frame: &mut Frame, area: Rect, view: &mut DetailView<'_>) {
    }
 
    if inner.width >= 46 {
-      let cols = Layout::horizontal([
+      let [graph_area, div_area, stats_area] = Layout::horizontal([
          Constraint::Percentage(64),
          Constraint::Length(1),
          Constraint::Percentage(36),
       ])
-      .split(inner);
-      render_net_mirrored_graph(frame, cols[0], &net_sel, palette);
-      render_vertical_divider(frame, cols[1], palette.divider);
-      render_net_stats_panel(frame, cols[2], &net_sel, snapshot, palette);
+      .areas(inner);
+      render_net_mirrored_graph(frame, graph_area, &net_sel, palette);
+      render_vertical_divider(frame, div_area, palette.divider);
+      render_net_stats_panel(frame, stats_area, &net_sel, snapshot, palette);
    } else {
-      let chunks = Layout::vertical([Constraint::Min(3), Constraint::Length(2)]).split(inner);
-      render_net_mirrored_graph(frame, chunks[0], &net_sel, palette);
-      render_net_stats_compact(frame, chunks[1], &net_sel, palette);
+      let [graph_area, stats_area] =
+         Layout::vertical([Constraint::Min(3), Constraint::Length(2)]).areas(inner);
+      render_net_mirrored_graph(frame, graph_area, &net_sel, palette);
+      render_net_stats_compact(frame, stats_area, &net_sel, palette);
    }
 }
 
@@ -799,20 +802,20 @@ fn render_net_mirrored_graph(
    }
    let top_h = area.height.saturating_sub(1) >> 1_u8;
    let bot_h = area.height.saturating_sub(1).saturating_sub(top_h);
-   let parts = Layout::vertical([
+   let [rx_area, div_area, tx_area] = Layout::vertical([
       Constraint::Length(top_h),
       Constraint::Length(1),
       Constraint::Length(bot_h),
    ])
-   .split(area);
+   .areas(area);
    let width = usize::from(area.width);
 
-   render_net_half(frame, parts[0], &net_sel.rx_history, width, false, palette);
+   render_net_half(frame, rx_area, &net_sel.rx_history, width, false, palette);
    frame.render_widget(
       Paragraph::new(section_divider("", width, palette)),
-      parts[1],
+      div_area,
    );
-   render_net_half(frame, parts[2], &net_sel.tx_history, width, true, palette);
+   render_net_half(frame, tx_area, &net_sel.tx_history, width, true, palette);
 }
 
 fn render_net_half(
@@ -1039,22 +1042,22 @@ fn render_proc_box(frame: &mut Frame, area: Rect, view: &mut DetailView<'_>) {
          .find(|proc| proc.pid == cached.pid)
          .map_or((cached, true), |live| (live, false))
    });
-   let parts = Layout::vertical([
+   let [inspect_area, table_area] = Layout::vertical([
       Constraint::Length(if inspected.is_some() { 4 } else { 0 }),
       Constraint::Min(2),
    ])
-   .split(inner);
+   .areas(inner);
    if let Some((proc_info, exited)) = inspected {
       render_proc_inspector(
          frame,
-         parts[0],
+         inspect_area,
          proc_info,
          exited,
          view.record.cwd_cache.as_ref(),
          palette,
       );
    }
-   render_proc_table(frame, parts[1], snapshot, view);
+   render_proc_table(frame, table_area, snapshot, view);
 }
 
 fn render_proc_table(

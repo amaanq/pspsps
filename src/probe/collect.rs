@@ -118,6 +118,11 @@ pub fn non_empty_trimmed(text: &str) -> Option<String> {
    }
 }
 
+/// Collects static hardware and OS metadata for the local host.
+///
+/// # Errors
+/// Returns an error if the current OS is unsupported or host metadata cannot be
+/// read.
 pub fn collect_local_hello() -> Result<HostInfo> {
    #[cfg(target_os = "linux")]
    {
@@ -136,6 +141,11 @@ pub fn collect_local_hello() -> Result<HostInfo> {
    }
 }
 
+/// Collects a single telemetry frame for the local host.
+///
+/// # Errors
+/// Returns an error if the current OS is unsupported or local telemetry cannot
+/// be read.
 pub fn collect_local_frame(
    seq: u64,
    interval_ms: u64,

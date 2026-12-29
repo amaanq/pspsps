@@ -115,14 +115,14 @@ pub fn render_cpu_box(frame: &mut Frame, area: Rect, record: &HostRecord, palett
       return;
    }
    let side_width = compute_side_width(inner, snapshot.cpu_cores_tenths.len(), &snapshot.gpus);
-   let cols = Layout::horizontal([
+   let [graph_area, _, side_area] = Layout::horizontal([
       Constraint::Min(12),
       Constraint::Length(1),
       Constraint::Length(side_width),
    ])
-   .split(inner);
-   render_cpu_graph(frame, cols[0], record, palette);
-   render_cpu_side_panel(frame, cols[2], record, snapshot, palette);
+   .areas(inner);
+   render_cpu_graph(frame, graph_area, record, palette);
+   render_cpu_side_panel(frame, side_area, record, snapshot, palette);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -309,16 +309,16 @@ fn render_cpu_side_panel(
       .unwrap_or(4)
       .min(inner.height.saturating_sub(2));
    let show_load = inner.height.saturating_sub(gpu_rows) >= 3;
-   let chunks = Layout::vertical([
+   let [total_area, cores_area, load_area, gpu_area] = Layout::vertical([
       Constraint::Length(1),
       Constraint::Min(1),
       Constraint::Length(u16::from(show_load)),
       Constraint::Length(gpu_rows),
    ])
-   .split(inner);
+   .areas(inner);
 
-   render_cpu_total_bar(frame, chunks[0], snapshot, palette);
-   render_cpu_cores(frame, chunks[1], record, snapshot, palette);
+   render_cpu_total_bar(frame, total_area, snapshot, palette);
+   render_cpu_cores(frame, cores_area, record, snapshot, palette);
    if show_load {
       let load = snapshot.load;
       let line = Line::from(vec![
@@ -334,10 +334,10 @@ fn render_cpu_side_panel(
          ),
       ])
       .alignment(Alignment::Right);
-      frame.render_widget(Paragraph::new(line), chunks[2]);
+      frame.render_widget(Paragraph::new(line), load_area);
    }
    if gpu_rows > 0 {
-      render_gpu_lines(frame, chunks[3], snapshot, palette);
+      render_gpu_lines(frame, gpu_area, snapshot, palette);
    }
 }
 
@@ -695,6 +695,7 @@ fn gpu_line(idx: usize, gpu: &RawGpu, palette: &Theme, layout: &GpuLayout) -> Li
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "test assertions")]
 mod tests {
    use std::slice;
 

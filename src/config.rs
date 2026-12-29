@@ -105,6 +105,11 @@ pub struct AppConfig {
 }
 
 impl AppConfig {
+   /// Loads configuration from CLI flags, config files, and SSH config.
+   ///
+   /// # Errors
+   /// Returns an error if the config or theme file cannot be read or parsed,
+   /// or if no hosts can be discovered.
    pub fn load(cli: &Cli) -> Result<Self> {
       let file_cfg = load_sources(cli)?;
       let interval = resolve_interval(cli, file_cfg.as_ref())?;
@@ -430,7 +435,7 @@ fn parse_toml_value(path: &Path, line: usize, raw: &str) -> Result<TomlVal> {
          trimmed
             .parse::<u64>()
             .map(TomlVal::Int)
-            .map_err(|_| cfg_err(path, line, format!("invalid value `{trimmed}`")))
+            .map_err(|err| cfg_err(path, line, format!("invalid value `{trimmed}`: {err}")))
       },
    }
 }
@@ -515,7 +520,7 @@ fn config_base_dirs() -> Vec<PathBuf> {
 }
 
 fn load_sources(cli: &Cli) -> Result<Option<FileConfig>> {
-   if let Some(ref path) = cli.config {
+   if let Some(path) = &cli.config {
       let content = fs::read_to_string(path).map_err(|cause| {
          Error::ConfigFile {
             action: "read config file",
@@ -542,10 +547,10 @@ fn resolve_theme(cli: &Cli, file_config: Option<&FileConfig>) -> Result<Theme> {
       .themes_dir
       .as_deref()
       .or_else(|| file_config?.themes_dir.as_deref());
-   let mut resolved = if let Some(ref name) = cli.theme {
+   let mut resolved = if let Some(name) = &cli.theme {
       load_named_theme(name, extra_dir, None)?
    } else if let Some(cfg) = file_config
-      && let Some(ref spanned) = cfg.theme_name
+      && let Some(spanned) = &cfg.theme_name
    {
       load_named_theme(&spanned.value, extra_dir, Some((&cfg.path, spanned.line)))?
    } else {
@@ -697,7 +702,7 @@ fn resolve_interval(cli: &Cli, file_config: Option<&FileConfig>) -> Result<Durat
       return Ok(Duration::from_millis(ms));
    }
    if let Some(cfg) = file_config
-      && let Some(ref spanned) = cfg.interval_ms
+      && let Some(spanned) = &cfg.interval_ms
    {
       if !(MIN_INTERVAL_MS..=MAX_INTERVAL_MS).contains(&spanned.value) {
          return Err(cfg_err(
@@ -775,7 +780,7 @@ struct SshBlock {
 fn discover_ssh_hosts(cli: &Cli, transport: TransportKind) -> Vec<HostSpec> {
    let explicit = cli.ssh_config.is_some();
    let mut queue = VecDeque::new();
-   if let Some(ref path) = cli.ssh_config {
+   if let Some(path) = &cli.ssh_config {
       queue.push_back(path.clone());
    } else {
       queue.push_back(PathBuf::from("/etc/ssh/ssh_config"));
@@ -946,6 +951,7 @@ fn wildcard_match(pattern: &str, name: &str) -> bool {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "test assertions")]
 mod tests {
    use std::path::Path;
 

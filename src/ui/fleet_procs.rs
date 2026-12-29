@@ -165,24 +165,24 @@ fn host_cpu_divisor(record: &HostRecord, cpu_scale: ProcCpuScale) -> u32 {
 }
 
 pub fn render_fleet_procs(frame: &mut Frame, area: Rect, view: &mut FleetProcView<'_>) {
-   let chunks = Layout::vertical([
+   let [table_area, hint_area, filter_area] = Layout::vertical([
       Constraint::Min(4),
       Constraint::Length(1),
       Constraint::Length(u16::from(view.filter_active)),
    ])
-   .split(area);
+   .areas(area);
 
    *view.hitboxes = FleetProcHitboxes::default();
-   render_table_box(frame, chunks[0], view);
+   render_table_box(frame, table_area, view);
    let hint = if view.filter_active {
       " type to filter (host, cmd, user, pid)  Enter apply  Esc cancel "
    } else {
       " Esc back  Enter jump to host+pid  ! shell  j/k scroll  \u{2190}/\u{2192} sort  S rev  / \
        filter  +/- ms  Space pause  ? help  q quit "
    };
-   render_hint_or_toast(frame, chunks[1], view.toast, hint, view.theme);
+   render_hint_or_toast(frame, hint_area, view.toast, hint, view.theme);
    if view.filter_active {
-      render_filter_bar(frame, chunks[2], view.filter_text, view.theme);
+      render_filter_bar(frame, filter_area, view.filter_text, view.theme);
    }
 }
 

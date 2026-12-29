@@ -122,25 +122,25 @@ pub struct OverviewView<'view> {
 }
 
 pub fn render_overview(frame: &mut Frame, area: Rect, view: &mut OverviewView<'_>) {
-   let chunks = Layout::vertical([
+   let [summary_area, table_area, hint_area, filter_area] = Layout::vertical([
       Constraint::Length(3),
       Constraint::Min(4),
       Constraint::Length(1),
       Constraint::Length(u16::from(view.filter_active)),
    ])
-   .split(area);
+   .areas(area);
 
-   render_summary_bar(frame, chunks[0], view);
-   render_host_table(frame, chunks[1], view);
+   render_summary_bar(frame, summary_area, view);
+   render_host_table(frame, table_area, view);
    let hint = if view.filter_active {
       " type to filter  Enter apply  Esc cancel "
    } else {
       " j/k move  Enter detail  P procs  p pin  ! shell  \u{2190}/\u{2192} sort  S rev  / filter  \
        o offline  +/- ms  r retry  ? help  q quit "
    };
-   render_hint_or_toast(frame, chunks[2], view.toast, hint, view.theme);
+   render_hint_or_toast(frame, hint_area, view.toast, hint, view.theme);
    if view.filter_active {
-      render_filter_bar(frame, chunks[3], view.filter_text, view.theme);
+      render_filter_bar(frame, filter_area, view.filter_text, view.theme);
    }
 }
 
@@ -708,8 +708,8 @@ fn build_temp_gpu_cell(snapshot: &HostSnapshot, palette: &Theme) -> Cell<'static
 }
 
 fn offline_status_text(record: &HostRecord, palette: &Theme) -> (String, Color) {
-   match record.state {
-      ConnectionState::Offline(ref reason) => {
+   match &record.state {
+      ConnectionState::Offline(reason) => {
          (
             format!("offline: {}", clean_error(reason)),
             palette.status_err,

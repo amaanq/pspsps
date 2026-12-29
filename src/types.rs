@@ -590,7 +590,7 @@ macro_rules! impl_sort_key {
             let len = Self::ORDER.len();
             let mut idx = 0;
             while idx < len {
-               if Self::ORDER[idx] as u8 == self as u8 {
+               if matches!((Self::ORDER[idx], self), $((Self::$variant, Self::$variant))|+) {
                   let target = if forward {
                      if idx + 1 == len { 0 } else { idx + 1 }
                   } else if idx == 0 {

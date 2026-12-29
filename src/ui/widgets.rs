@@ -198,7 +198,7 @@ pub fn border_pills<const N: usize>(
 ) -> (Line<'static>, [Rect; N]) {
    let mut widths = [0_u16; N];
    let mut total_width = u16::try_from(N + 1).unwrap_or(0);
-   for (idx, &(ref label, _)) in items.iter().enumerate() {
+   for (idx, (label, _)) in items.iter().enumerate() {
       let width = u16::try_from(label.chars().count()).unwrap_or(0);
       widths[idx] = width;
       total_width = total_width.saturating_add(width);
