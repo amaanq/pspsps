@@ -114,7 +114,7 @@ pub fn render_cpu_box(frame: &mut Frame, area: Rect, record: &HostRecord, palett
       render_cpu_graph(frame, inner, record, palette);
       return;
    }
-   let side_width = (inner.width * 42 / 100).clamp(52, 78);
+   let side_width = compute_side_width(inner, snapshot.cpu_cores_tenths.len(), snapshot.gpus.len());
    let cols = Layout::horizontal([
       Constraint::Min(12),
       Constraint::Length(1),
@@ -123,6 +123,127 @@ pub fn render_cpu_box(frame: &mut Frame, area: Rect, record: &HostRecord, palett
    .split(inner);
    render_cpu_graph(frame, cols[0], record, palette);
    render_cpu_side_panel(frame, cols[2], record, snapshot, palette);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CoreGridPlan {
+   columns:     usize,
+   idx_digits:  usize,
+   spark_width: usize,
+   gap:         usize,
+}
+
+impl CoreGridPlan {
+   const fn cell_width(self) -> usize {
+      let label_w = self.idx_digits + 2;
+      let spark_w = if self.spark_width >= 2 {
+         self.spark_width + 1
+      } else {
+         0
+      };
+      label_w + spark_w + 4
+   }
+}
+
+fn side_core_rows(inner_height: u16, gpu_count: usize) -> usize {
+   let panel_inner_h = inner_height.saturating_sub(2);
+   let gpu_rows = u16::try_from(gpu_count)
+      .unwrap_or(4)
+      .min(panel_inner_h.saturating_sub(2));
+   let show_load = panel_inner_h.saturating_sub(gpu_rows) >= 3;
+   usize::from(panel_inner_h.saturating_sub(1 + u16::from(show_load) + gpu_rows))
+}
+
+const fn core_grid_side_width(
+   columns: usize,
+   idx_digits: usize,
+   spark_width: usize,
+   gap: usize,
+) -> usize {
+   let plan = CoreGridPlan {
+      columns,
+      idx_digits,
+      spark_width,
+      gap,
+   };
+   // 2 border cols + 2 inner padding cols + cells + inter-column gaps.
+   4 + columns * plan.cell_width() + columns.saturating_sub(1) * gap
+}
+
+fn compute_side_width(inner: Rect, core_count: usize, gpu_count: usize) -> u16 {
+   let inner_w = usize::from(inner.width);
+   let min_graph = (inner_w / 6).clamp(14, 32);
+   let max_side = inner_w.saturating_sub(min_graph + 1);
+   let base_cap = if gpu_count == 0 { 64 } else { 74 };
+   let base_side = (inner_w * 38 / 100).clamp(50, base_cap).min(max_side);
+
+   let avail_rows = side_core_rows(inner.height, gpu_count);
+   if core_count == 0 || avail_rows == 0 {
+      return u16::try_from(base_side).unwrap_or(inner.width);
+   }
+
+   let idx_digits = if core_count >= 100 { 3 } else { 2 };
+   let columns = core_count
+      .div_ceil(avail_rows)
+      .max(if core_count > 1 { 2 } else { 1 });
+   let target_spark = if columns <= 4 { 8 } else { 6 };
+
+   let desired = (2..=target_spark)
+      .rev()
+      .map(|spark| core_grid_side_width(columns, idx_digits, spark, 2))
+      .chain([
+         core_grid_side_width(columns, idx_digits, 0, 2),
+         core_grid_side_width(columns, idx_digits, 0, 1),
+      ])
+      .find(|&width| width <= max_side)
+      .or_else(|| {
+         let cluster_label_w = idx_digits * 2 + 2;
+         [2_usize, 4, 8, 16, 32].into_iter().find_map(|group_size| {
+            let groups = core_count.div_ceil(group_size);
+            let cluster_cols = groups.div_ceil(avail_rows).max(2);
+            let target_cell = cluster_label_w + 12;
+            let min_cell = cluster_label_w + 9;
+            let min_w = 4 + cluster_cols * min_cell + cluster_cols.saturating_sub(1);
+            (min_w <= max_side).then(|| {
+               (4 + cluster_cols * target_cell + cluster_cols.saturating_sub(1)).min(max_side)
+            })
+         })
+      })
+      .unwrap_or(base_side);
+
+   let chosen = desired.max(base_side).min(max_side);
+   u16::try_from(chosen).unwrap_or(inner.width)
+}
+
+fn plan_core_grid(
+   core_count: usize,
+   avail_width: usize,
+   avail_rows: usize,
+) -> Option<CoreGridPlan> {
+   if core_count == 0 || avail_rows == 0 {
+      return None;
+   }
+   let idx_digits = if core_count >= 100 { 3 } else { 2 };
+   let columns = core_count
+      .div_ceil(avail_rows)
+      .max(if core_count > 1 { 2 } else { 1 });
+   let usable = avail_width.saturating_sub(2);
+   let fixed = idx_digits + 6;
+   for gap in [2_usize, 1] {
+      let min_needed = columns * fixed + columns.saturating_sub(1) * gap;
+      if min_needed <= usable {
+         let per_col = usable.saturating_sub(columns.saturating_sub(1) * gap) / columns;
+         let extra = per_col.saturating_sub(fixed);
+         let spark_width = if extra >= 3 { (extra - 1).min(12) } else { 0 };
+         return Some(CoreGridPlan {
+            columns,
+            idx_digits,
+            spark_width,
+            gap,
+         });
+      }
+   }
+   None
 }
 
 fn render_cpu_graph(frame: &mut Frame, area: Rect, record: &HostRecord, palette: &Theme) {
@@ -260,29 +381,19 @@ fn render_cpu_cores(
       usize::from(area.height),
    );
 
-   let idx_digits = if core_count >= 100 { 3 } else { 2 };
-   let min_single_w = 7 + idx_digits;
-   let min_cols = core_count.div_ceil(avail_rows).max(2);
-   if avail_width > min_cols * min_single_w {
-      let columns = if core_count <= 32 && avail_rows >= core_count.div_ceil(2) {
-         2
-      } else if avail_width >= 56 && core_count > 16 && min_cols <= 4 {
-         4
-      } else {
-         min_cols
-      };
+   if let Some(plan) = plan_core_grid(core_count, avail_width, avail_rows) {
       render_cpu_core_grid(
          frame,
          area,
          cores,
          &record.metrics.history().core_tenths,
-         columns,
-         idx_digits,
+         plan,
          palette,
       );
       return;
    }
 
+   let idx_digits = if core_count >= 100 { 3 } else { 2 };
    render_cpu_core_clusters(frame, area, cores, idx_digits, palette);
 }
 
@@ -291,20 +402,24 @@ fn render_cpu_core_grid<const CAP: usize>(
    area: Rect,
    cores: &[u16],
    core_history: &[RingBuf<u16, CAP>],
-   columns: usize,
-   idx_digits: usize,
+   plan: CoreGridPlan,
    palette: &Theme,
 ) {
    let avail_rows = usize::from(area.height);
-   let rows_needed = cores.len().div_ceil(columns);
-   let cell_width = usize::from(area.width).saturating_sub(1) / columns;
-   let label_w = idx_digits + 2;
-   let spark_width = cell_width.saturating_sub(label_w + 6).min(12);
+   let rows_needed = cores.len().div_ceil(plan.columns);
+   let usable = usize::from(area.width).saturating_sub(2);
+   let cell_w = plan.cell_width();
+   let gaps = plan.columns.saturating_sub(1);
+   let slack = usable.saturating_sub(plan.columns * cell_w);
+   let (base_gap, extra_gaps) = slack
+      .checked_div(gaps)
+      .map_or((0, 0), |base| (base, slack % gaps));
+   let idx_digits = plan.idx_digits;
 
    let mut lines = Vec::with_capacity(rows_needed.min(avail_rows));
    for row_idx in 0..rows_needed.min(avail_rows) {
       let mut spans = vec![Span::raw(" ")];
-      for col_idx in 0..columns {
+      for col_idx in 0..plan.columns {
          let core_idx = col_idx * rows_needed + row_idx;
          let Some(&tenths) = cores.get(core_idx) else {
             continue;
@@ -314,19 +429,17 @@ fn render_cpu_core_grid<const CAP: usize>(
             format!("C{core_idx:0idx_digits$} "),
             palette.subtle,
          ));
-         if spark_width >= 2 {
+         if plan.spark_width >= 2 {
             let hist = core_history
                .get(core_idx)
                .map_or_else(Vec::new, RingBuf::to_vec);
-            spans.extend(braille_spark_spans(&hist, 1000, spark_width, palette));
+            spans.extend(braille_spark_spans(&hist, 1000, plan.spark_width, palette));
             spans.push(Span::raw(" "));
          }
          spans.push(fg_span(format_tenths_whole(tenths), color));
-         if col_idx + 1 < columns {
-            let used = label_w + spark_width + usize::from(spark_width >= 2) + 4;
-            spans.push(Span::raw(
-               " ".repeat(cell_width.saturating_sub(used).max(2)),
-            ));
+         if col_idx + 1 < plan.columns {
+            let gap = base_gap + usize::from(col_idx < extra_gaps);
+            spans.push(Span::raw(" ".repeat(gap.max(plan.gap))));
          }
       }
       lines.push(Line::from(spans));
@@ -505,4 +618,43 @@ fn gpu_line(idx: usize, gpu: &RawGpu, palette: &Theme, layout: &GpuLayout) -> Li
       ));
    }
    Line::from(spans)
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn side_panel_expands_for_high_core_counts_and_keeps_graph_room() {
+      let inner = Rect::new(0, 0, 190, 20);
+      let small = compute_side_width(inner, 16, 0);
+      let medium = compute_side_width(inner, 64, 0);
+      let large = compute_side_width(inner, 96, 0);
+      let huge = compute_side_width(inner, 128, 0);
+
+      assert!(small < medium);
+      assert!(medium < large);
+      assert!(large < huge);
+      assert!(inner.width - huge >= 32);
+
+      let plan_96 = plan_core_grid(96, usize::from(large - 2), 16).unwrap();
+      assert_eq!(plan_96.columns, 6);
+      assert!(plan_96.spark_width >= 6);
+
+      let plan_128 = plan_core_grid(128, usize::from(huge - 2), 16).unwrap();
+      assert_eq!(plan_128.columns, 8);
+      assert!(plan_128.spark_width >= 6);
+   }
+
+   #[test]
+   fn huge_core_counts_fit_individual_cores_before_clustering() {
+      let inner = Rect::new(0, 0, 190, 20);
+      let side_192 = compute_side_width(inner, 192, 0);
+      let plan_192 = plan_core_grid(192, usize::from(side_192 - 2), 16).unwrap();
+      assert_eq!(plan_192.columns, 12);
+      assert!(
+         plan_192.columns * plan_192.cell_width() + (plan_192.columns - 1) * plan_192.gap + 2
+            <= usize::from(side_192 - 2)
+      );
+   }
 }
