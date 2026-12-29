@@ -315,7 +315,6 @@ pub struct RawProc {
    pub cpu_tenths: u32,
    pub rss_bytes:  u64,
    pub vsz_bytes:  u64,
-   pub elapsed:    String,
    pub comm:       String,
    pub cmd:        String,
 }
@@ -457,9 +456,6 @@ pub struct HostHistory {
    pub net_tx_bps:        RingBuf<u64, HISTORY_LEN>,
    pub net_iface_rx_bps:  HashMap<String, RingBuf<u64, HISTORY_LEN>>,
    pub net_iface_tx_bps:  HashMap<String, RingBuf<u64, HISTORY_LEN>>,
-   pub disk_read_bps:     RingBuf<u64, HISTORY_LEN>,
-   pub disk_write_bps:    RingBuf<u64, HISTORY_LEN>,
-   pub gpu_tenths:        RingBuf<u16, HISTORY_LEN>,
 }
 
 #[derive(Debug, Clone)]
@@ -620,6 +616,5 @@ impl DetailBoxes {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcRow {
    pub proc_index: usize,
-   pub depth:      usize,
    pub prefix:     String,
 }

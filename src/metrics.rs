@@ -159,7 +159,6 @@ impl HostMetrics {
       let cpu_temp_milli = select_cpu_temp(&sensors);
       let mut sorted_gpus = gpus;
       sort_gpus(&mut sorted_gpus);
-      let gpu_tenths = max_active_gpu_tenths(&sorted_gpus);
 
       self.update_previous(cpu, net, disks, received_at);
 
@@ -185,7 +184,7 @@ impl HostMetrics {
          updated_at: received_at,
       };
 
-      self.record_history(&snapshot, gpu_tenths);
+      self.record_history(&snapshot);
       self.snapshot = Some(snapshot);
    }
 
@@ -214,7 +213,7 @@ impl HostMetrics {
       self.previous_received_at = Some(received_at);
    }
 
-   fn record_history(&mut self, snapshot: &HostSnapshot, gpu_tenths: u16) {
+   fn record_history(&mut self, snapshot: &HostSnapshot) {
       let hist = &mut self.history;
       hist.cpu_tenths.push(snapshot.cpu_total.total_tenths);
       if hist.core_tenths.len() != snapshot.cpu_cores_tenths.len() {
@@ -254,9 +253,6 @@ impl HostMetrics {
             .or_default()
             .push(iface.tx_bytes_per_sec);
       }
-      hist.disk_read_bps.push(snapshot.disk_total_read_bps);
-      hist.disk_write_bps.push(snapshot.disk_total_write_bps);
-      hist.gpu_tenths.push(gpu_tenths);
    }
 }
 
@@ -518,15 +514,6 @@ fn sort_gpus(gpus: &mut [RawGpu]) {
    });
 }
 
-fn max_active_gpu_tenths(gpus: &[RawGpu]) -> u16 {
-   gpus
-      .iter()
-      .filter(|gpu| gpu.power_state == GpuPowerState::Active)
-      .filter_map(|gpu| gpu.busy_tenths)
-      .max()
-      .unwrap_or(0)
-}
-
 fn sensor_score(sensor: &RawSensor) -> Option<usize> {
    let chip = sensor.chip.to_ascii_lowercase();
    let label = sensor.label.to_ascii_lowercase();
@@ -629,7 +616,6 @@ fn build_flat_proc_rows(
       .map(|index| {
          ProcRow {
             proc_index: index,
-            depth:      0,
             prefix:     String::new(),
          }
       })
@@ -645,20 +631,19 @@ fn build_tree_rows(
    visited: &mut HashSet<usize>,
    rows: &mut Vec<ProcRow>,
 ) {
-   let mut stack: Vec<(usize, usize, String, String)> = roots
+   let mut stack: Vec<(usize, String, String)> = roots
       .iter()
       .rev()
-      .map(|index| (*index, 0, String::new(), String::new()))
+      .map(|index| (*index, String::new(), String::new()))
       .collect();
-   while let Some((index, depth, row_prefix, child_indent)) = stack.pop() {
+   while let Some((index, row_prefix, child_indent)) = stack.pop() {
       if !visited.insert(index) {
          continue;
       }
       let proc = &procs[index];
       rows.push(ProcRow {
          proc_index: index,
-         depth,
-         prefix: row_prefix,
+         prefix:     row_prefix,
       });
       let kids = children.get(&proc.pid).cloned().unwrap_or_default();
       let ordered = sorted_indices(procs, kids, sort_key, reversed);
@@ -673,7 +658,7 @@ fn build_tree_rows(
          let next_row_prefix = format!("{child_indent}{connector}");
          let indent_suffix = if last { "   " } else { "\u{2502}  " };
          let next_indent = format!("{child_indent}{indent_suffix}");
-         stack.push((child, depth + 1, next_row_prefix, next_indent));
+         stack.push((child, next_row_prefix, next_indent));
       }
    }
 }

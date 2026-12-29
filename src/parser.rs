@@ -829,7 +829,6 @@ pub fn parse_ps_line(line: &str) -> Option<RawProc> {
       cpu_tenths,
       rss_bytes,
       vsz_bytes,
-      elapsed: fields[off + 3].to_owned(),
       comm,
       cmd,
    })
