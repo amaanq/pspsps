@@ -530,6 +530,11 @@ fn render_disks_right(frame: &mut Frame, area: Rect, snapshot: &HostSnapshot, pa
       .map(|mount| format_bytes_short(mount.used_bytes).len())
       .max()
       .unwrap_or(4);
+   let max_total_w = visible_mounts
+      .iter()
+      .map(|mount| format_bytes_short(mount.total_bytes).len())
+      .max()
+      .unwrap_or(4);
    for mount in visible_mounts {
       let pct = ratio_tenths(mount.used_bytes, mount.total_bytes);
       let label = short_mount_name(&mount.mount_point, 9);
@@ -538,15 +543,16 @@ fn render_disks_right(frame: &mut Frame, area: Rect, snapshot: &HostSnapshot, pa
          format_bytes_short(mount.total_bytes),
       );
       if tall {
+         let label_len = label.chars().count();
          lines.push(Line::from(vec![
             bold_span(format!(" {label}"), palette.fg),
-            Span::raw(" ".repeat(width.saturating_sub(label.len() + total_str.len() + 2))),
+            Span::raw(" ".repeat(width.saturating_sub(label_len + total_str.len() + 2))),
             fg_span(format!("{total_str} "), palette.subtle),
          ]));
          let mut bar = vec![fg_span(" Used ", palette.muted)];
          bar.extend(meter_bar_gradient(
             pct,
-            width.saturating_sub(14 + max_used_w).max(4),
+            width.saturating_sub(13 + max_used_w).max(4),
             MeterPalette::Cpu,
             palette,
          ));
@@ -563,7 +569,7 @@ fn render_disks_right(frame: &mut Frame, area: Rect, snapshot: &HostSnapshot, pa
          let mut spans = vec![fg_span(format!(" {label:<8} "), palette.fg)];
          spans.extend(meter_bar_gradient(
             pct,
-            width.saturating_sub(24).max(4),
+            width.saturating_sub(18 + max_used_w + max_total_w).max(4),
             MeterPalette::Cpu,
             palette,
          ));
@@ -571,7 +577,10 @@ fn render_disks_right(frame: &mut Frame, area: Rect, snapshot: &HostSnapshot, pa
             format!(" {:>4}", format_tenths_whole(pct)),
             palette.pct_color(pct),
          ));
-         spans.push(fg_span(format!(" {used_str}/{total_str}"), palette.subtle));
+         spans.push(fg_span(
+            format!(" {used_str:>max_used_w$}/{total_str:>max_total_w$} "),
+            palette.subtle,
+         ));
          lines.push(Line::from(spans));
       }
    }
@@ -631,6 +640,9 @@ fn append_disk_io_lines(
       .unwrap_or(6)
       .clamp(6, width.saturating_sub(reserved).clamp(6, 18));
 
+   let right_w = 28_usize;
+   let left_w = 2 + label_w + usize::from(show_sub) * (sub_w + 1);
+   let gap = width.saturating_sub(left_w + right_w);
    for disk in visible {
       let primary = truncate_pad(disk_primary_name(disk), label_w);
       let mut spans = vec![fg_span(format!(" {primary} "), palette.fg)];
@@ -638,6 +650,9 @@ fn append_disk_io_lines(
          let sub_text = disk_secondary_name(disk)
             .map_or_else(|| " ".repeat(sub_w), |text| truncate_pad(text, sub_w));
          spans.push(fg_span(format!("{sub_text} "), palette.muted));
+      }
+      if gap > 0 {
+         spans.push(Span::raw(" ".repeat(gap)));
       }
       spans.extend([
          fg_span(
@@ -649,7 +664,7 @@ fn append_disk_io_lines(
             palette.status_warn,
          ),
          fg_span(
-            format!(" {:>4}", format_tenths_whole(disk.busy_tenths)),
+            format!(" {:>4} ", format_tenths_whole(disk.busy_tenths)),
             palette.pct_color(disk.busy_tenths),
          ),
       ]);
