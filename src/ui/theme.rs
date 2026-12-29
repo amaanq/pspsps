@@ -403,27 +403,3 @@ const fn interpolate_color(start: Color, end: Color, num: usize, den: usize) -> 
       },
    }
 }
-
-/// Strips verbose ssh/qsh transport prefixes to keep error text crisp in
-/// tables.
-#[must_use]
-pub fn clean_error(raw: &str) -> String {
-   let mut text = raw
-      .lines()
-      .map(str::trim)
-      .find(|line| !line.is_empty())
-      .unwrap_or(raw)
-      .trim();
-   for prefix in ["Error:", "ssh:"] {
-      text = text.strip_prefix(prefix).map_or(text, str::trim);
-   }
-   if let Some(pos) = text.find(": ")
-      && (text.starts_with("connect to host ") || text.contains('@'))
-   {
-      text = text.get(pos + 2..).map_or(text, str::trim);
-   }
-   text
-      .strip_prefix("fatal:")
-      .map_or(text, str::trim)
-      .to_owned()
-}

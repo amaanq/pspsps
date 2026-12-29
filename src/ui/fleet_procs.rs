@@ -31,7 +31,11 @@ use crate::{
    },
    ui::{
       app::HostRecord,
-      format::{
+      theme::{
+         self,
+         Theme,
+      },
+      widgets::{
          bold_span,
          border_pills,
          fg_span,
@@ -41,10 +45,6 @@ use crate::{
          rounded_block,
          row_counter,
          table_rows_rect,
-      },
-      theme::{
-         self,
-         Theme,
       },
    },
 };

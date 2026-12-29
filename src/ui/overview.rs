@@ -39,12 +39,7 @@ use crate::{
       app::HostRecord,
       format::{
          average_u16,
-         bold_span,
          braille_spark_str,
-         cell_left,
-         cell_right,
-         dim_span,
-         fg_span,
          format_bytes,
          format_bytes_short,
          format_load,
@@ -53,6 +48,18 @@ use crate::{
          format_temp,
          format_tenths,
          format_uptime,
+      },
+      theme::{
+         self,
+         MeterPalette,
+         Theme,
+      },
+      widgets::{
+         bold_span,
+         cell_left,
+         cell_right,
+         dim_span,
+         fg_span,
          interval_pill_spans,
          meter_bar_gradient,
          render_filter_bar,
@@ -60,11 +67,6 @@ use crate::{
          rounded_block,
          row_counter,
          table_rows_rect,
-      },
-      theme::{
-         self,
-         MeterPalette,
-         Theme,
       },
    },
 };
@@ -667,7 +669,7 @@ fn offline_status_text(record: &HostRecord, palette: &Theme) -> (String, Color) 
    match record.state {
       ConnectionState::Offline(ref reason) => {
          (
-            format!("offline: {}", theme::clean_error(reason)),
+            format!("offline: {}", clean_error(reason)),
             palette.status_err,
          )
       },
@@ -679,7 +681,7 @@ fn offline_status_text(record: &HostRecord, palette: &Theme) -> (String, Color) 
          let attempt = info.attempt;
          let text = record.last_error.as_deref().map_or_else(
             || format!("retry {attempt}/3 in {secs}s"),
-            |err| format!("retry {attempt}/3 ({secs}s): {}", theme::clean_error(err)),
+            |err| format!("retry {attempt}/3 ({secs}s): {}", clean_error(err)),
          );
          (text, palette.status_warn)
       },
@@ -688,4 +690,25 @@ fn offline_status_text(record: &HostRecord, palette: &Theme) -> (String, Color) 
          (String::from("waiting..."), palette.muted)
       },
    }
+}
+
+fn clean_error(raw: &str) -> String {
+   let mut text = raw
+      .lines()
+      .map(str::trim)
+      .find(|line| !line.is_empty())
+      .unwrap_or(raw)
+      .trim();
+   for prefix in ["Error:", "ssh:"] {
+      text = text.strip_prefix(prefix).map_or(text, str::trim);
+   }
+   if let Some(pos) = text.find(": ")
+      && (text.starts_with("connect to host ") || text.contains('@'))
+   {
+      text = text.get(pos + 2..).map_or(text, str::trim);
+   }
+   text
+      .strip_prefix("fatal:")
+      .map_or(text, str::trim)
+      .to_owned()
 }

@@ -92,12 +92,6 @@ use crate::{
          collect_fleet_procs,
          render_fleet_procs,
       },
-      format::{
-         bold_span,
-         fg_span,
-         rounded_block,
-         table_row_at,
-      },
       overview::{
          OverviewHitbox,
          OverviewView,
@@ -105,6 +99,12 @@ use crate::{
          render_overview,
       },
       theme::Theme,
+      widgets::{
+         bold_span,
+         fg_span,
+         rounded_block,
+         table_row_at,
+      },
    },
 };
 
