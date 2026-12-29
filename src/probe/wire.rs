@@ -41,6 +41,8 @@ use crate::{
 /// Returns an error if writing to stdout fails with a non-`BrokenPipe` I/O
 /// error.
 pub fn run_probe_cwd(pid: u32) -> Result<()> {
+   #[cfg(target_os = "macos")]
+   maybe_elevate_darwin(&["--probe-cwd", &pid.to_string()]);
    if let Some(cwd) = collect_local_proc_cwd(pid) {
       let mut out = io::stdout().lock();
       if let Err(err) = writeln!(out, "{cwd}")
@@ -62,6 +64,8 @@ pub fn run_probe_cwd(pid: u32) -> Result<()> {
 /// fails.
 pub fn run_probe_stdout(interval_ms: u64) -> Result<()> {
    let clamped = interval_ms.max(MIN_INTERVAL_MS);
+   #[cfg(target_os = "macos")]
+   maybe_elevate_darwin(&["--probe", "--interval-ms", &clamped.to_string()]);
    let period = Duration::from_millis(clamped);
    let hello = collect_local_hello()?;
    let stdout = io::stdout();
@@ -361,36 +365,67 @@ where
    Ok(())
 }
 
+#[cfg(target_os = "macos")]
+#[expect(
+   unsafe_code,
+   reason = "POSIX geteuid check before optional sudo elevation"
+)]
+fn maybe_elevate_darwin(args: &[&str]) {
+   use std::{
+      env,
+      os::unix::process::CommandExt as _,
+      path::{
+         Path,
+         PathBuf,
+      },
+      process::{
+         Command,
+         Stdio,
+      },
+   };
+
+   // SAFETY: `geteuid` has no preconditions and returns the effective UID.
+   if unsafe { libc::geteuid() } == 0 {
+      return;
+   }
+   let system_bin = Path::new("/run/current-system/sw/bin/pspsps");
+   let bin = if system_bin.is_file() {
+      system_bin.to_path_buf()
+   } else if let Some(arg0) = env::args_os()
+      .next()
+      .filter(|arg| Path::new(arg).is_absolute())
+   {
+      PathBuf::from(arg0)
+   } else {
+      let Ok(exe) = env::current_exe() else {
+         return;
+      };
+      exe
+   };
+   let allowed = Command::new("sudo")
+      .args(["-n", "-l"])
+      .arg(&bin)
+      .args(args)
+      .stdin(Stdio::null())
+      .stdout(Stdio::null())
+      .stderr(Stdio::null())
+      .status()
+      .is_ok_and(|status| status.success());
+   if allowed {
+      let _ = Command::new("sudo").arg("-n").arg(&bin).args(args).exec();
+   }
+}
+
 fn write_cpu<Writer>(out: &mut Writer, cpu: &RawCpuSample) -> io::Result<()>
 where
    Writer: Write,
 {
-   match cpu {
-      RawCpuSample::Ticks { total, cores } => {
-         writeln!(out, "@STAT")?;
-         write_tick_row(out, "cpu", total)?;
-         for (idx, core) in cores.iter().enumerate() {
-            write_tick_row(out, &format!("cpu{idx}"), core)?;
-         }
-         Ok(())
-      },
-      RawCpuSample::Percent {
-         user_tenths,
-         system_tenths,
-         idle_tenths,
-      } => {
-         writeln!(
-            out,
-            "@DARWIN_CPU\nCPU usage: {}.{}% user, {}.{}% sys, {}.{}% idle",
-            user_tenths / 10,
-            user_tenths % 10,
-            system_tenths / 10,
-            system_tenths % 10,
-            idle_tenths / 10,
-            idle_tenths % 10,
-         )
-      },
+   writeln!(out, "@STAT")?;
+   write_tick_row(out, "cpu", &cpu.total)?;
+   for (idx, core) in cpu.cores.iter().enumerate() {
+      write_tick_row(out, &format!("cpu{idx}"), core)?;
    }
+   Ok(())
 }
 
 fn write_tick_row<Writer>(out: &mut Writer, label: &str, ticks: &RawCpuTicks) -> io::Result<()>
@@ -540,7 +575,7 @@ mod tests {
       RawFrame {
          seq:          1,
          received_at:  Instant::now(),
-         cpu:          Some(RawCpuSample::Ticks {
+         cpu:          Some(RawCpuSample {
             total: RawCpuTicks {
                user: 300,
                nice: 0,
@@ -672,7 +707,7 @@ mod tests {
       let got_frame = decoded_frame.unwrap();
       assert!(matches!(
          &got_frame.cpu,
-         Some(RawCpuSample::Ticks {
+         Some(RawCpuSample {
             cores,
             total: _total,
          }) if cores.len() == 2

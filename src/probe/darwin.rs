@@ -339,7 +339,7 @@ fn collect_cpu() -> Option<RawCpuSample> {
    // SAFETY: frees the VM allocation returned by `host_processor_info`.
    let _ = unsafe { libc::vm_deallocate(task_port, info_ptr.addr(), alloc_bytes) };
 
-   (!cores.is_empty()).then_some(RawCpuSample::Ticks { total, cores })
+   (!cores.is_empty()).then_some(RawCpuSample { total, cores })
 }
 
 #[expect(unsafe_code, reason = "Mach host_statistics64 VM memory query")]

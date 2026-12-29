@@ -2,7 +2,6 @@ use std::{
    io::{
       BufRead as _,
       BufReader,
-      Write as _,
    },
    process::{
       Child,
@@ -57,7 +56,6 @@ use crate::{
       HostId,
       HostSpec,
       MIN_INTERVAL_MS,
-      OsKind,
       ReconnectInfo,
       TransportKind,
    },
@@ -345,9 +343,9 @@ impl FleetManager {
       }
    }
 
-   pub fn request_proc_cwd(&self, host_id: HostId, pid: u32, os_kind: OsKind) {
+   pub fn request_proc_cwd(&self, host_id: HostId, pid: u32) {
       if let Some(sender) = self.commands.get(host_id) {
-         let _ = sender.send(HostCommand::FetchProcCwd { pid, os: os_kind });
+         let _ = sender.send(HostCommand::FetchProcCwd { pid });
       }
    }
 }
@@ -420,7 +418,7 @@ fn run_local_host(
                continue 'outer;
             },
             Ok(HostCommand::SetInterval(next)) => interval = next,
-            Ok(HostCommand::FetchProcCwd { pid, os: _os_kind }) => {
+            Ok(HostCommand::FetchProcCwd { pid }) => {
                send_cwd(event_tx, host_id, pid, probe::collect_local_proc_cwd(pid));
             },
             Err(RecvTimeoutError::Timeout) => {
@@ -481,7 +479,7 @@ fn run_remote_host(
                worker.reset_for_reconnect(worker.active_transport);
             }
          },
-         Ok(HostCommand::FetchProcCwd { pid, os: os_kind }) => {
+         Ok(HostCommand::FetchProcCwd { pid }) => {
             dispatch_cwd_fetch(
                worker.handle.as_ref(),
                worker.active_transport,
@@ -489,7 +487,6 @@ fn run_remote_host(
                spec,
                event_tx,
                pid,
-               os_kind,
             );
          },
          Err(RecvTimeoutError::Timeout) => worker.handle_timeout(stale_after),
@@ -497,7 +494,16 @@ fn run_remote_host(
    }
 }
 
-fn build_remote_command(spec: &HostSpec, transport: TransportKind) -> Command {
+fn remote_probe_cmd(interval_ms: u64) -> String {
+   let clamped = interval_ms.max(MIN_INTERVAL_MS);
+   format!("pspsps --probe --interval-ms {clamped}")
+}
+
+fn remote_cwd_cmd(pid: u32) -> String {
+   format!("pspsps --probe-cwd {pid}")
+}
+
+fn build_remote_command(spec: &HostSpec, transport: TransportKind, remote_cmd: &str) -> Command {
    let program = match transport {
       TransportKind::Ssh => "ssh",
       TransportKind::Qsh => "qsh",
@@ -534,7 +540,7 @@ fn build_remote_command(spec: &HostSpec, transport: TransportKind) -> Command {
    command
       .args(&spec.ssh_args)
       .arg(spec.ssh_target())
-      .args(["sh", "-s"]);
+      .arg(remote_cmd);
    command
 }
 
@@ -567,14 +573,10 @@ fn spawn_quicsh_session(
 ) -> Result<(RemoteHandle, Receiver<StreamEvent>), String> {
    let options = QuicConnectOptions::new(spec.ssh_target()).connect_timeout(CONNECT_TIMEOUT);
    let client = QuicClient::connect(&options).map_err(|err| format!("quicsh: {err}"))?;
+   let cmd = remote_probe_cmd(interval_ms);
    let stream = client
-      .exec("sh -s")
+      .exec(&cmd)
       .map_err(|err| format!("quicsh exec: {err}"))?;
-
-   let script = probe::bootstrap_script(interval_ms);
-   stream
-      .write_stdin(script.as_bytes())
-      .map_err(|err| format!("quicsh stdin: {err}"))?;
    stream
       .close_stdin()
       .map_err(|err| format!("quicsh eof: {err}"))?;
@@ -634,22 +636,14 @@ fn dispatch_cwd_fetch(
    spec: &HostSpec,
    event_tx: &Sender<HostEvent>,
    pid: u32,
-   os_kind: OsKind,
 ) {
    #[cfg(feature = "quicsh")]
    if let Some(RemoteHandle::Quic(client)) = handle {
-      spawn_quicsh_cwd_worker(client, host_id, event_tx.clone(), pid, os_kind);
+      spawn_quicsh_cwd_worker(client, host_id, event_tx.clone(), pid);
       return;
    }
    let _ = handle;
-   spawn_cwd_worker(
-      host_id,
-      spec.clone(),
-      transport,
-      event_tx.clone(),
-      pid,
-      os_kind,
-   );
+   spawn_cwd_worker(host_id, spec.clone(), transport, event_tx.clone(), pid);
 }
 
 #[cfg(feature = "quicsh")]
@@ -658,15 +652,13 @@ fn spawn_quicsh_cwd_worker(
    host_id: HostId,
    event_tx: Sender<HostEvent>,
    pid: u32,
-   os_kind: OsKind,
 ) {
-   let Ok(stream) = client.exec("sh -s") else {
+   let cmd = remote_cwd_cmd(pid);
+   let Ok(stream) = client.exec(&cmd) else {
       send_cwd(&event_tx, host_id, pid, None);
       return;
    };
-   let mut cmd = probe::cwd_probe_command(os_kind, pid);
-   cmd.push('\n');
-   if stream.write_stdin(cmd.as_bytes()).is_err() || stream.close_stdin().is_err() {
+   if stream.close_stdin().is_err() {
       send_cwd(&event_tx, host_id, pid, None);
       return;
    }
@@ -699,19 +691,15 @@ fn spawn_remote_child(
    interval_ms: u64,
    stderr_buf: Arc<Mutex<String>>,
 ) -> Result<(Child, Receiver<StreamEvent>), String> {
-   let mut command = build_remote_command(spec, transport);
+   let cmd = remote_probe_cmd(interval_ms);
+   let mut command = build_remote_command(spec, transport, &cmd);
    let mut child = command
-      .stdin(Stdio::piped())
+      .stdin(Stdio::null())
       .stdout(Stdio::piped())
       .stderr(Stdio::piped())
       .spawn()
       .map_err(|err| format!("spawn {transport} failed: {err}"))?;
 
-   if let Some(mut stdin) = child.stdin.take() {
-      let script = probe::bootstrap_script(interval_ms);
-      let _ = stdin.write_all(script.as_bytes());
-      let _ = stdin.flush();
-   }
    if let Some(stderr_handle) = child.stderr.take() {
       let _ = spawn_stderr_reader(stderr_handle, stderr_buf);
    }
@@ -794,12 +782,12 @@ fn spawn_cwd_worker(
    transport: TransportKind,
    event_tx: Sender<HostEvent>,
    pid: u32,
-   os_kind: OsKind,
 ) {
    thread::spawn(move || {
-      let mut command = build_remote_command(&spec, transport);
+      let cmd = remote_cwd_cmd(pid);
+      let mut command = build_remote_command(&spec, transport, &cmd);
       let Ok(mut child) = command
-         .stdin(Stdio::piped())
+         .stdin(Stdio::null())
          .stdout(Stdio::piped())
          .stderr(Stdio::null())
          .spawn()
@@ -807,12 +795,6 @@ fn spawn_cwd_worker(
          send_cwd(&event_tx, host_id, pid, None);
          return;
       };
-      if let Some(mut stdin) = child.stdin.take() {
-         let cmd = probe::cwd_probe_command(os_kind, pid);
-         let _ = stdin.write_all(cmd.as_bytes());
-         let _ = stdin.write_all(b"\n");
-         let _ = stdin.flush();
-      }
       let cwd = child.stdout.take().and_then(|stdout_handle| {
          BufReader::new(stdout_handle)
             .lines()

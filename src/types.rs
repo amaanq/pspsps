@@ -211,20 +211,11 @@ impl RawCpuTicks {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RawCpuSample {
+pub struct RawCpuSample {
    /// Cumulative CPU tick counters (Linux `/proc/stat` or macOS Mach
    /// `host_processor_info`), supporting exact delta total and per-core usage.
-   Ticks {
-      total: RawCpuTicks,
-      cores: Vec<RawCpuTicks>,
-   },
-   /// Pre-computed aggregate percentages in tenths of a percent (shell fallback
-   /// on Darwin hosts without `pspsps --probe`).
-   Percent {
-      user_tenths:   u16,
-      system_tenths: u16,
-      idle_tenths:   u16,
-   },
+   pub total: RawCpuTicks,
+   pub cores: Vec<RawCpuTicks>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -554,7 +545,7 @@ pub enum HostEventKind {
 pub enum HostCommand {
    Reconnect,
    SetInterval(Duration),
-   FetchProcCwd { pid: u32, os: OsKind },
+   FetchProcCwd { pid: u32 },
    Shutdown,
 }
 

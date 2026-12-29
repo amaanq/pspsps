@@ -72,7 +72,6 @@ use crate::{
       HostSpec,
       MAX_INTERVAL_MS,
       MIN_INTERVAL_MS,
-      OsKind,
       ProcCpuScale,
       ProcRow,
       ProcSortKey,
@@ -900,7 +899,6 @@ impl<'mgr> App<'mgr> {
       let Some(record) = self.records.get(entry.host_id).filter(|rec| rec.has_data()) else {
          return;
       };
-      let os_kind = record.metrics.info().map_or(OsKind::Linux, |info| info.os);
       let inspected_proc = record
          .metrics
          .snapshot()
@@ -927,9 +925,7 @@ impl<'mgr> App<'mgr> {
          })
          .unwrap_or(0);
       self.detail.table_state.select(Some(row_pos));
-      self
-         .manager
-         .request_proc_cwd(entry.host_id, entry.pid, os_kind);
+      self.manager.request_proc_cwd(entry.host_id, entry.pid);
    }
 
    fn run_interactive_shell(
@@ -1031,10 +1027,9 @@ impl<'mgr> App<'mgr> {
          self.detail.inspected_proc = None;
       } else {
          self.detail.inspected_proc = Some(raw_proc.clone());
-         let os_kind = record.metrics.info().map_or(OsKind::Linux, |info| info.os);
          self
             .manager
-            .request_proc_cwd(self.detail.host_id, raw_proc.pid, os_kind);
+            .request_proc_cwd(self.detail.host_id, raw_proc.pid);
       }
    }
 

@@ -59,10 +59,7 @@ enum Section {
    Sensors,
    Gpu,
    Proc,
-   DarwinCpu,
    DarwinMem,
-   DarwinNet,
-   DarwinDisk,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -249,7 +246,7 @@ impl FrameDecoder {
       match self.section {
          Section::Stat => {
             if let Some((total, cores)) = parse_proc_stat(&text) {
-               self.frame.cpu = Some(RawCpuSample::Ticks { total, cores });
+               self.frame.cpu = Some(RawCpuSample { total, cores });
             }
          },
          Section::CpuFreq => self.frame.cpu_freq_khz = parse_cpufreq_section(&text),
@@ -268,11 +265,6 @@ impl FrameDecoder {
          Section::Proc => {
             self.frame.procs = Some(text.lines().filter_map(parse_ps_line).collect());
          },
-         Section::DarwinCpu => {
-            if let Some(sample) = parse_darwin_cpu(&text) {
-               self.frame.cpu = Some(sample);
-            }
-         },
          Section::DarwinMem => {
             self.frame.mem = Some(parse_darwin_mem(
                &text,
@@ -280,8 +272,6 @@ impl FrameDecoder {
                self.hello.mem_total_bytes,
             ));
          },
-         Section::DarwinNet => self.frame.net = parse_darwin_net(&text),
-         Section::DarwinDisk => self.frame.disks = parse_darwin_disk(&text),
          Section::None => {},
       }
    }
@@ -312,11 +302,8 @@ fn parse_section_marker(line: &str) -> Section {
       "@MOUNTS" => Section::Mounts,
       "@SENSORS" => Section::Sensors,
       "@GPU" => Section::Gpu,
-      "@PROC" | "@PROC_DARWIN" => Section::Proc,
-      "@DARWIN_CPU" => Section::DarwinCpu,
+      "@PROC" => Section::Proc,
       "@DARWIN_MEM" => Section::DarwinMem,
-      "@DARWIN_NET" => Section::DarwinNet,
-      "@DARWIN_DISK" => Section::DarwinDisk,
       _ => Section::None,
    }
 }
@@ -1054,41 +1041,6 @@ fn lookup_systemd_hwdb(vendor_id: &str, device_id: &str) -> Option<String> {
 }
 
 #[must_use]
-pub fn parse_darwin_cpu(text: &str) -> Option<RawCpuSample> {
-   for trimmed in text.lines().map(str::trim) {
-      if let Some(rest) = trimmed.strip_prefix("CPU usage:") {
-         return Some(RawCpuSample::Percent {
-            user_tenths:   parse_cpu_usage_percent(rest, "user")?,
-            system_tenths: parse_cpu_usage_percent(rest, "sys")?,
-            idle_tenths:   parse_cpu_usage_percent(rest, "idle")?,
-         });
-      }
-      let fields: Vec<&str> = trimmed.split_whitespace().collect();
-      if (fields.len() == 3 || fields.len() == 6)
-         && fields
-            .iter()
-            .all(|field| field.chars().all(|ch| ch.is_ascii_digit() || ch == '.'))
-      {
-         let parse_pct = |raw: &str| u16::try_from(parse_scaled_decimal(raw, 1)?).ok();
-         return Some(RawCpuSample::Percent {
-            user_tenths:   parse_pct(fields[0])?,
-            system_tenths: parse_pct(fields[1])?,
-            idle_tenths:   parse_pct(fields[2])?,
-         });
-      }
-   }
-   None
-}
-
-fn parse_cpu_usage_percent(text: &str, label: &str) -> Option<u16> {
-   let before = text.get(..text.find(&format!("% {label}"))?)?;
-   let start = before
-      .rfind(|ch: char| !ch.is_ascii_digit() && ch != '.')
-      .map_or(0, |offset| offset + 1);
-   u16::try_from(parse_scaled_decimal(before.get(start..)?, 1)?).ok()
-}
-
-#[must_use]
 pub fn parse_darwin_mem(text: &str, page_size: u64, mem_total: u64) -> RawMemSample {
    let (mut free, mut active, mut inactive, mut speculative, mut wired, mut compressed) =
       (0_u64, 0_u64, 0_u64, 0_u64, 0_u64, 0_u64);
@@ -1153,62 +1105,6 @@ fn extract_swap_value(text: &str, key: &str) -> Option<u64> {
          .checked_div(100)?,
    )
    .ok()
-}
-
-#[must_use]
-pub fn parse_darwin_net(text: &str) -> Vec<RawNetDev> {
-   text
-      .lines()
-      .filter_map(|line| {
-         let fields: Vec<&str> = line.split_whitespace().collect();
-         if fields.len() < 10 || !fields[2].starts_with("<Link#") {
-            return None;
-         }
-         let off = usize::from(fields.len() >= 11 && fields[3].contains(':'));
-         Some(RawNetDev {
-            name:       fields[0].to_owned(),
-            rx_packets: fields[3 + off].parse().ok()?,
-            rx_bytes:   fields[5 + off].parse().ok()?,
-            tx_packets: fields[6 + off].parse().ok()?,
-            tx_bytes:   fields[8 + off].parse().ok()?,
-         })
-      })
-      .collect()
-}
-
-#[must_use]
-pub fn parse_darwin_disk(text: &str) -> Vec<RawDiskDev> {
-   let mut disk_names: Vec<String> = Vec::new();
-   let mut devices = Vec::new();
-   for line in text.lines() {
-      let fields: Vec<&str> = line.split_whitespace().collect();
-      if fields.is_empty() {
-         continue;
-      }
-      if fields.iter().all(|field| field.starts_with("disk")) {
-         disk_names = fields.into_iter().map(str::to_owned).collect();
-         continue;
-      }
-      if disk_names.is_empty() || fields.len() != disk_names.len() * 3 {
-         continue;
-      }
-      for (index, name) in mem::take(&mut disk_names).into_iter().enumerate() {
-         if let Some(bytes) = parse_scaled_decimal(fields[index * 3 + 2], 2)
-            .and_then(|val| val.checked_mul(1024 * 1024))
-            .and_then(|val| val.checked_div(100))
-         {
-            devices.push(RawDiskDev {
-               name,
-               label: None,
-               model: None,
-               read_bytes: bytes,
-               write_bytes: 0,
-               io_ms: 0,
-            });
-         }
-      }
-   }
-   devices
 }
 
 #[cfg(test)]

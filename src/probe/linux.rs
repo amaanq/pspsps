@@ -107,7 +107,7 @@ pub fn collect_hello() -> Result<HostInfo> {
 
 pub fn collect_frame(seq: u64, interval_ms: u64, cache: &mut LocalProbeCache) -> Result<RawFrame> {
    let proc_stat = read_required("/proc/stat", "read /proc/stat")?;
-   let cpu = parse_proc_stat(&proc_stat).map(|(total, cores)| RawCpuSample::Ticks { total, cores });
+   let cpu = parse_proc_stat(&proc_stat).map(|(total, cores)| RawCpuSample { total, cores });
    let cpu_freq_khz = collect_cpu_freq_khz();
    let mem = read_to_string("/proc/meminfo")
       .ok()

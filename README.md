@@ -2,8 +2,7 @@
 
 A terminal system monitor for Linux and macOS fleets over `ssh` or
 [`quicsh`](https://github.com/amaanq/quicsh), with no remote daemon to run.
-If `pspsps` is on the remote host it execs `pspsps --probe`, otherwise it falls
-back to a shell loop over `/proc` or `sysctl`/`ps`. The local host is read
+Remote hosts run `pspsps --probe` over the session; the local host is read
 directly unless `--no-local` is passed.
 
 Default builds spawn `ssh` or `qsh` as a subprocess to avoid pulling in
