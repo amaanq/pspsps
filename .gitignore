@@ -2,6 +2,7 @@
 
 !.cargo/
 !.cargo/**
+!.clippy.toml
 !.editorconfig
 !.envrc
 !.gitignore

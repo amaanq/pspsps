@@ -695,7 +695,6 @@ fn gpu_line(idx: usize, gpu: &RawGpu, palette: &Theme, layout: &GpuLayout) -> Li
 }
 
 #[cfg(test)]
-#[expect(clippy::unwrap_used, reason = "test assertions")]
 mod tests {
    use std::slice;
 

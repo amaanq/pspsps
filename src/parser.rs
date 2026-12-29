@@ -1212,7 +1212,6 @@ pub fn parse_darwin_disk(text: &str) -> Vec<RawDiskDev> {
 }
 
 #[cfg(test)]
-#[expect(clippy::unwrap_used, reason = "test assertions")]
 mod tests {
    use super::*;
    use crate::types::OsKind;

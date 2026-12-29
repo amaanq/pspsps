@@ -830,7 +830,6 @@ pub fn build_proc_rows(
 }
 
 #[cfg(test)]
-#[expect(clippy::unwrap_used, reason = "test assertions")]
 mod tests {
    use std::time::{
       Duration,

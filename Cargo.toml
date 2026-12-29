@@ -12,6 +12,7 @@ categories   = [ "command-line-utilities" ]
 exclude      = [
   ".cade",
   ".cargo/",
+  ".clippy.toml",
   ".editorconfig",
   ".github/",
   ".rustfmt.toml",
@@ -53,12 +54,12 @@ let_underscore_must_use         = "allow"
 let_underscore_untyped          = "allow"
 missing_docs_in_private_items   = "allow"
 missing_inline_in_public_items  = "allow"
+mod_module_files                = "allow"
 module_name_repetitions         = "allow"
 multiple_crate_versions         = "allow"
 must_use_without_reason         = "allow"
 pattern_type_mismatch           = "allow"
 question_mark_used              = "allow"
-self_named_module_files         = "allow"
 separated_literal_suffix        = "allow"
 single_call_fn                  = "allow"
 std_instead_of_alloc            = "allow"

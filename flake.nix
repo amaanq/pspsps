@@ -32,6 +32,7 @@
       pkgSrc = lib.fileset.toSource {
         root = ./.;
         fileset = lib.fileset.unions [
+          ./.clippy.toml
           ./Cargo.lock
           ./Cargo.toml
           ./src
@@ -42,6 +43,7 @@
         root = ./.;
         fileset = lib.fileset.unions [
           ./.cargo
+          ./.clippy.toml
           ./.rustfmt.toml
           ./.tack
           ./.tombi.toml
