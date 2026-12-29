@@ -16,6 +16,7 @@ use ratatui::{
    },
    widgets::{
       Cell,
+      HighlightSpacing,
       Paragraph,
       Row,
       Table,
@@ -72,6 +73,7 @@ use crate::{
          row_counter,
          section_divider,
          table_rows_rect,
+         truncate_middle_pad,
          truncate_pad,
       },
    },
@@ -617,34 +619,49 @@ fn append_disk_io_lines(
    }
    lines.push(section_divider("io", width, palette));
    let visible = &snapshot.disks[..snapshot.disks.len().min(height.saturating_sub(lines.len()))];
-   let show_sub = width >= 46
-      && visible
-         .iter()
-         .any(|disk| disk_secondary_name(disk).is_some());
-   let sub_w = if show_sub {
-      visible
-         .iter()
-         .filter_map(disk_secondary_name)
-         .map(|text| text.chars().count())
-         .max()
-         .unwrap_or(4)
-         .min(width.saturating_sub(42).clamp(8, 22))
-   } else {
-      0
-   };
-   let reserved = 29 + usize::from(show_sub) * (sub_w + 1);
-   let label_w = visible
+   let read_w = visible
+      .iter()
+      .map(|disk| format_rate(disk.read_bytes_per_sec).len())
+      .max()
+      .unwrap_or(4)
+      .max(4);
+   let write_w = visible
+      .iter()
+      .map(|disk| format_rate(disk.write_bytes_per_sec).len())
+      .max()
+      .unwrap_or(4)
+      .max(4);
+   let max_primary = visible
       .iter()
       .map(|disk| disk_primary_name(disk).chars().count())
       .max()
-      .unwrap_or(6)
-      .clamp(6, width.saturating_sub(reserved).clamp(6, 18));
+      .unwrap_or(6);
+   let max_sub = visible
+      .iter()
+      .filter_map(disk_secondary_name)
+      .map(|text| text.chars().count())
+      .max()
+      .unwrap_or(0);
 
-   let right_w = 28_usize;
+   let wide_right = 12 + read_w + write_w;
+   let compact_right = 11 + read_w + write_w;
+   let use_wide_sep = width >= 2 + max_primary + wide_right;
+   let (rw_sep, right_w) = if use_wide_sep {
+      ("  ", wide_right)
+   } else {
+      (" ", compact_right)
+   };
+
+   let avail_names = width.saturating_sub(2 + right_w);
+   let label_w = max_primary.min(avail_names).max(6).min(avail_names.max(1));
+   let sub_budget = avail_names.saturating_sub(label_w + 1);
+   let show_sub = max_sub > 0 && sub_budget >= 6;
+   let sub_w = if show_sub { max_sub.min(sub_budget) } else { 0 };
+
    let left_w = 2 + label_w + usize::from(show_sub) * (sub_w + 1);
    let gap = width.saturating_sub(left_w + right_w);
    for disk in visible {
-      let primary = truncate_pad(disk_primary_name(disk), label_w);
+      let primary = truncate_middle_pad(disk_primary_name(disk), label_w);
       let mut spans = vec![fg_span(format!(" {primary} "), palette.fg)];
       if show_sub {
          let sub_text = disk_secondary_name(disk)
@@ -656,11 +673,14 @@ fn append_disk_io_lines(
       }
       spans.extend([
          fg_span(
-            format!("R {:>8}", format_rate(disk.read_bytes_per_sec)),
+            format!("R {:>read_w$}", format_rate(disk.read_bytes_per_sec)),
             palette.net_rx.mid,
          ),
          fg_span(
-            format!("  W {:>8}", format_rate(disk.write_bytes_per_sec)),
+            format!(
+               "{rw_sep}W {:>write_w$}",
+               format_rate(disk.write_bytes_per_sec)
+            ),
             palette.status_warn,
          ),
          fg_span(
@@ -1098,6 +1118,8 @@ fn render_proc_table(
          Row::new(headers).style(theme::foreground(palette.subtle).add_modifier(Modifier::BOLD)),
       )
       .row_highlight_style(palette.selected_row())
+      .highlight_symbol(Line::from(bold_span("\u{25b8} ", palette.accent)))
+      .highlight_spacing(HighlightSpacing::Always)
       .column_spacing(1);
    frame.render_stateful_widget(table, table_area, view.proc_table_state);
    view.hitboxes.proc_offset = view.proc_table_state.offset();

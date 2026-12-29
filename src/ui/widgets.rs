@@ -118,6 +118,21 @@ pub fn truncate_pad(text: &str, width: usize) -> String {
    format!("{head}\u{2026}")
 }
 
+pub fn truncate_middle_pad(text: &str, width: usize) -> String {
+   let count = text.chars().count();
+   if count <= width {
+      return format!("{text}{}", " ".repeat(width - count));
+   }
+   if width <= 4 {
+      return truncate_pad(text, width);
+   }
+   let tail_len = (width / 3).clamp(2, 4);
+   let head_len = width.saturating_sub(tail_len + 1);
+   let head: String = text.chars().take(head_len).collect();
+   let tail: String = text.chars().skip(count - tail_len).collect();
+   format!("{head}\u{2026}{tail}")
+}
+
 pub fn section_divider(label: &str, width: usize, palette: &Theme) -> Line<'static> {
    if label.is_empty() {
       return Line::from(fg_span("\u{2500}".repeat(width), palette.divider));

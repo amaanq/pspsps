@@ -129,7 +129,7 @@ impl Theme {
          mem_cached:   Gradient::new(Color::Cyan, Color::Cyan, Color::Cyan),
          mem_free:     Gradient::new(Color::Gray, Color::Gray, Color::Gray),
          net_rx:       Gradient::new(Color::Blue, Color::Cyan, Color::Green),
-         net_tx:       Gradient::new(Color::Magenta, Color::LightRed, Color::Red),
+         net_tx:       Gradient::new(Color::Magenta, Color::Magenta, Color::LightMagenta),
       }
    }
 
@@ -179,10 +179,11 @@ impl Theme {
 
    #[must_use]
    pub const fn selected_row(&self) -> Style {
-      let base = self.selected_host_row();
-      match self.selected_fg {
-         Some(fg) => base.fg(fg),
-         None => base,
+      match (self.selected_bg, self.selected_fg) {
+         (Some(bg), Some(fg)) => Style::new().bg(bg).fg(fg).add_modifier(Modifier::BOLD),
+         (Some(bg), None) => Style::new().bg(bg).add_modifier(Modifier::BOLD),
+         (None, Some(fg)) => Style::new().fg(fg).add_modifier(Modifier::BOLD),
+         (None, None) => Style::new().fg(self.accent).add_modifier(Modifier::BOLD),
       }
    }
 
@@ -190,11 +191,7 @@ impl Theme {
    pub const fn selected_host_row(&self) -> Style {
       match self.selected_bg {
          Some(bg) => Style::new().bg(bg).add_modifier(Modifier::BOLD),
-         None => {
-            Style::new()
-               .add_modifier(Modifier::REVERSED)
-               .add_modifier(Modifier::BOLD)
-         },
+         None => Style::new().add_modifier(Modifier::BOLD),
       }
    }
 

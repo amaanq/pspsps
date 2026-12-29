@@ -503,8 +503,19 @@ fn build_host_row(
 
    let [load, mem, net, disk, temp_gpu, status] =
       build_host_metrics_cells(record, reachable, palette, layout);
+   let indicator = if is_selected {
+      Cell::from(Line::from(vec![
+         bold_span("\u{25b8}", palette.accent),
+         Span::styled(dot.to_string(), dot_style),
+      ]))
+   } else {
+      Cell::from(Line::from(vec![
+         Span::raw(" "),
+         Span::styled(dot.to_string(), dot_style),
+      ]))
+   };
    Row::new([
-      cell_left(dot.to_string(), dot_style),
+      indicator,
       Cell::from(Line::from(build_host_name_spans(
          record,
          reachable,

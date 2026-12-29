@@ -13,6 +13,7 @@ use ratatui::{
    widgets::{
       Block,
       Cell,
+      HighlightSpacing,
       Row,
       Table,
       TableState,
@@ -309,6 +310,8 @@ fn render_table_box(frame: &mut Frame, area: Rect, view: &mut FleetProcView<'_>)
    ])
    .header(header)
    .row_highlight_style(palette.selected_row())
+   .highlight_symbol(Line::from(bold_span("\u{25b8} ", palette.accent)))
+   .highlight_spacing(HighlightSpacing::Always)
    .column_spacing(1);
    frame.render_stateful_widget(table, inner, view.table_state);
    view.hitboxes.offset = view.table_state.offset();

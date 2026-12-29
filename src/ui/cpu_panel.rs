@@ -114,7 +114,7 @@ pub fn render_cpu_box(frame: &mut Frame, area: Rect, record: &HostRecord, palett
       render_cpu_graph(frame, inner, record, palette);
       return;
    }
-   let side_width = compute_side_width(inner, snapshot.cpu_cores_tenths.len(), snapshot.gpus.len());
+   let side_width = compute_side_width(inner, snapshot.cpu_cores_tenths.len(), &snapshot.gpus);
    let cols = Layout::horizontal([
       Constraint::Min(12),
       Constraint::Length(1),
@@ -170,16 +170,17 @@ const fn core_grid_side_width(
    4 + columns * plan.cell_width() + columns.saturating_sub(1) * gap
 }
 
-fn compute_side_width(inner: Rect, core_count: usize, gpu_count: usize) -> u16 {
+fn compute_side_width(inner: Rect, core_count: usize, gpus: &[RawGpu]) -> u16 {
    let inner_w = usize::from(inner.width);
    let min_graph = (inner_w / 6).clamp(14, 32);
    let max_side = inner_w.saturating_sub(min_graph + 1);
-   let base_cap = if gpu_count == 0 { 64 } else { 74 };
+   let base_cap = if gpus.is_empty() { 64 } else { 74 };
    let base_side = (inner_w * 38 / 100).clamp(50, base_cap).min(max_side);
+   let gpu_min = gpu_side_width(gpus).min(max_side);
 
-   let avail_rows = side_core_rows(inner.height, gpu_count);
+   let avail_rows = side_core_rows(inner.height, gpus.len());
    if core_count == 0 || avail_rows == 0 {
-      return u16::try_from(base_side).unwrap_or(inner.width);
+      return u16::try_from(base_side.max(gpu_min)).unwrap_or(inner.width);
    }
 
    let idx_digits = if core_count >= 100 { 3 } else { 2 };
@@ -211,7 +212,7 @@ fn compute_side_width(inner: Rect, core_count: usize, gpu_count: usize) -> u16 {
       })
       .unwrap_or(base_side);
 
-   let chosen = desired.max(base_side).min(max_side);
+   let chosen = desired.max(gpu_min).max(base_side).min(max_side);
    u16::try_from(chosen).unwrap_or(inner.width)
 }
 
@@ -536,7 +537,12 @@ fn render_cpu_core_clusters(
 
 struct GpuLayout {
    name_width: usize,
+   bar_width:  usize,
    vram_width: usize,
+   temp_width: usize,
+   pow_width:  usize,
+   sep:        usize,
+   slack:      usize,
    has_temp:   bool,
    has_power:  bool,
 }
@@ -550,24 +556,75 @@ fn gpu_vram_text(gpu: &RawGpu) -> String {
    }
 }
 
-fn render_gpu_lines(frame: &mut Frame, area: Rect, snapshot: &HostSnapshot, palette: &Theme) {
-   let width = usize::from(area.width);
-   let (mut name_width, mut vram_width) = (0_usize, 2_usize);
+fn gpu_metrics_extents(gpus: &[RawGpu]) -> (usize, usize, usize, usize, bool, bool) {
+   let (mut name_w, mut vram_w, mut temp_w, mut pow_w) = (0_usize, 2_usize, 2_usize, 2_usize);
    let (mut has_temp, mut has_power) = (false, false);
-   for gpu in &snapshot.gpus {
-      name_width = name_width.max(gpu.name.chars().count());
-      vram_width = vram_width.max(gpu_vram_text(gpu).len());
-      has_temp |= gpu.temp_milli.is_some();
-      has_power |= gpu.power_milliwatts.is_some();
+   for gpu in gpus {
+      name_w = name_w.max(gpu.name.chars().count());
+      vram_w = vram_w.max(gpu_vram_text(gpu).len());
+      if let Some(milli) = gpu.temp_milli {
+         has_temp = true;
+         temp_w = temp_w.max(format_temp(milli).chars().count());
+      }
+      if let Some(milliwatts) = gpu.power_milliwatts {
+         has_power = true;
+         pow_w = pow_w.max(format_watts(milliwatts).len());
+      }
    }
-   let extra_w = usize::from(has_temp) * 8 + usize::from(has_power) * 7;
-   let layout = GpuLayout {
-      name_width: name_width.min(width.saturating_sub(24 + vram_width + extra_w).max(8)),
+   (name_w, vram_w, temp_w, pow_w, has_temp, has_power)
+}
+
+fn gpu_side_width(gpus: &[RawGpu]) -> usize {
+   if gpus.is_empty() {
+      return 0;
+   }
+   let (max_name, vram_w, temp_w, pow_w, has_temp, has_power) = gpu_metrics_extents(gpus);
+   let target_name = max_name.min(28);
+   let sep = 2_usize;
+   let right = 8
+      + 6
+      + (sep + vram_w)
+      + usize::from(has_temp) * (sep + temp_w)
+      + usize::from(has_power) * (sep + pow_w)
+      + 1;
+   // 2 border cols + " GPU0 " (6) + name + " " (1) + right metrics
+   2 + 6 + target_name + 1 + right
+}
+
+fn plan_gpu_layout(gpus: &[RawGpu], width: usize) -> GpuLayout {
+   let (max_name, vram_width, temp_width, pow_width, has_temp, has_power) =
+      gpu_metrics_extents(gpus);
+   let right_for = |bar_w: usize, sep: usize| {
+      bar_w
+         + 6
+         + (sep + vram_width)
+         + usize::from(has_temp) * (sep + temp_width)
+         + usize::from(has_power) * (sep + pow_width)
+         + 1
+   };
+   let (bar_width, sep) = [(8_usize, 2_usize), (8, 1), (6, 1), (4, 1)]
+      .into_iter()
+      .find(|&(bar_w, gap)| 7 + max_name + right_for(bar_w, gap) <= width)
+      .unwrap_or((4, 1));
+   let right_w = right_for(bar_width, sep);
+   let avail_name = width.saturating_sub(7 + right_w).max(8);
+   let name_width = max_name.min(avail_name);
+   let slack = width.saturating_sub(7 + name_width + right_w);
+   GpuLayout {
+      name_width,
+      bar_width,
       vram_width,
+      temp_width,
+      pow_width,
+      sep,
+      slack,
       has_temp,
       has_power,
-   };
+   }
+}
 
+fn render_gpu_lines(frame: &mut Frame, area: Rect, snapshot: &HostSnapshot, palette: &Theme) {
+   let layout = plan_gpu_layout(&snapshot.gpus, usize::from(area.width));
    let lines: Vec<Line> = snapshot
       .gpus
       .iter()
@@ -587,25 +644,36 @@ fn gpu_line(idx: usize, gpu: &RawGpu, palette: &Theme, layout: &GpuLayout) -> Li
    }
    let busy = gpu.busy_tenths.unwrap_or(0);
    let vram_w = layout.vram_width;
+   let temp_w = layout.temp_width;
+   let pow_w = layout.pow_width;
+   let gap = " ".repeat(layout.sep);
    let mut spans = vec![
       bold_span(format!(" GPU{idx} "), palette.accent),
-      fg_span(format!("{padded} "), palette.fg),
+      fg_span(
+         format!("{padded}{}", " ".repeat(1 + layout.slack)),
+         palette.fg,
+      ),
    ];
-   spans.extend(meter_bar_gradient(busy, 8, MeterPalette::Cpu, palette));
+   spans.extend(meter_bar_gradient(
+      busy,
+      layout.bar_width,
+      MeterPalette::Cpu,
+      palette,
+   ));
    spans.push(fg_span(
       format!(" {:>5}", format_tenths(busy)),
       palette.pct_color(busy),
    ));
    spans.push(fg_span(
-      format!("  {:>vram_w$}", gpu_vram_text(gpu)),
+      format!("{gap}{:>vram_w$}", gpu_vram_text(gpu)),
       palette.subtle,
    ));
    if layout.has_temp {
       spans.push(gpu.temp_milli.map_or_else(
-         || fg_span("      --", palette.muted),
+         || fg_span(format!("{gap}{:>temp_w$}", "--"), palette.muted),
          |milli| {
             fg_span(
-               format!("  {:>6}", format_temp(milli)),
+               format!("{gap}{:>temp_w$}", format_temp(milli)),
                palette.temp_color(milli),
             )
          },
@@ -613,24 +681,33 @@ fn gpu_line(idx: usize, gpu: &RawGpu, palette: &Theme, layout: &GpuLayout) -> Li
    }
    if layout.has_power {
       spans.push(gpu.power_milliwatts.map_or_else(
-         || fg_span("     --", palette.muted),
-         |watts| fg_span(format!("  {:>5}", format_watts(watts)), palette.status_warn),
+         || fg_span(format!("{gap}{:>pow_w$}", "--"), palette.muted),
+         |watts| {
+            fg_span(
+               format!("{gap}{:>pow_w$}", format_watts(watts)),
+               palette.status_warn,
+            )
+         },
       ));
    }
+   spans.push(Span::raw(" "));
    Line::from(spans)
 }
 
 #[cfg(test)]
 mod tests {
+   use std::slice;
+
    use super::*;
+   use crate::types::GpuVendor;
 
    #[test]
    fn side_panel_expands_for_high_core_counts_and_keeps_graph_room() {
       let inner = Rect::new(0, 0, 190, 20);
-      let small = compute_side_width(inner, 16, 0);
-      let medium = compute_side_width(inner, 64, 0);
-      let large = compute_side_width(inner, 96, 0);
-      let huge = compute_side_width(inner, 128, 0);
+      let small = compute_side_width(inner, 16, &[]);
+      let medium = compute_side_width(inner, 64, &[]);
+      let large = compute_side_width(inner, 96, &[]);
+      let huge = compute_side_width(inner, 128, &[]);
 
       assert!(small < medium);
       assert!(medium < large);
@@ -649,12 +726,31 @@ mod tests {
    #[test]
    fn huge_core_counts_fit_individual_cores_before_clustering() {
       let inner = Rect::new(0, 0, 190, 20);
-      let side_192 = compute_side_width(inner, 192, 0);
+      let side_192 = compute_side_width(inner, 192, &[]);
       let plan_192 = plan_core_grid(192, usize::from(side_192 - 2), 16).unwrap();
       assert_eq!(plan_192.columns, 12);
       assert!(
          plan_192.columns * plan_192.cell_width() + (plan_192.columns - 1) * plan_192.gap + 2
             <= usize::from(side_192 - 2)
       );
+   }
+
+   #[test]
+   fn side_panel_expands_to_fit_gpu_name_without_truncation() {
+      let gpu = RawGpu {
+         index:            0,
+         name:             String::from("Radeon RX 9070/9070 XT"),
+         vendor:           GpuVendor::Amd,
+         power_state:      GpuPowerState::Active,
+         busy_tenths:      Some(150),
+         vram_used_bytes:  Some(5_000_000_000),
+         vram_total_bytes: Some(16_000_000_000),
+         temp_milli:       Some(52_000_i32),
+         power_milliwatts: Some(65_000),
+      };
+      let inner = Rect::new(0, 0, 160, 20);
+      let side = compute_side_width(inner, 32, slice::from_ref(&gpu));
+      let layout = plan_gpu_layout(slice::from_ref(&gpu), usize::from(side - 2));
+      assert_eq!(layout.name_width, "Radeon RX 9070/9070 XT".len());
    }
 }
