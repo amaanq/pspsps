@@ -342,8 +342,21 @@ fn build_host_table_block(
 
 struct OverviewColumnWidths {
    host_name: usize,
+   host_col:  usize,
    mem_used:  usize,
    mem_total: usize,
+}
+
+fn host_badge(record: &HostRecord, palette: &Theme) -> Option<(&'static str, Color)> {
+   if record.spec.is_local {
+      Some(("[local]", palette.accent))
+   } else if record.pinned {
+      Some(("[pin]", palette.status_warn))
+   } else if record.active_transport == TransportKind::Qsh {
+      Some(("[qsh]", palette.border_net))
+   } else {
+      None
+   }
 }
 
 fn compute_overview_layout(view: &OverviewView<'_>) -> OverviewColumnWidths {
@@ -358,8 +371,28 @@ fn compute_overview_layout(view: &OverviewView<'_>) -> OverviewColumnWidths {
          mem_total = mem_total.max(format_bytes_short(snapshot.mem.total_bytes).len());
       }
    }
+   host_name = host_name.min(20);
+   let mut host_col = host_name;
+   for &host_index in view.visible_indices {
+      let Some(record) = view.records.get(host_index) else {
+         continue;
+      };
+      let badge_w = host_badge(record, view.theme).map_or(0, |(text, _)| 1 + text.len());
+      let label_w = record
+         .spec
+         .label
+         .as_ref()
+         .map_or(0, |label| 3 + label.chars().count());
+      let row_w = if badge_w > 0 || label_w > 0 {
+         host_name.max(record.spec.name.chars().count()) + badge_w + label_w
+      } else {
+         record.spec.name.chars().count()
+      };
+      host_col = host_col.max(row_w);
+   }
    OverviewColumnWidths {
-      host_name: host_name.min(20),
+      host_name,
+      host_col: host_col.clamp(12, 32),
       mem_used,
       mem_total,
    }
@@ -417,12 +450,13 @@ fn render_host_table(frame: &mut Frame, area: Rect, view: &mut OverviewView<'_>)
       return;
    }
 
+   let host_col_width = u16::try_from(layout.host_col).unwrap_or(16);
    let mem_col_width = u16::try_from(20 + layout.mem_used + layout.mem_total)
       .unwrap_or(32)
       .max(29);
    let table = Table::new(rows, [
       Constraint::Length(2),
-      Constraint::Min(15),
+      Constraint::Min(host_col_width),
       Constraint::Length(8),
       Constraint::Length(16),
       Constraint::Length(6),
@@ -504,15 +538,7 @@ fn build_host_name_spans(
    } else {
       theme::dimmed(palette.muted)
    };
-   let badge = if record.spec.is_local {
-      Some(("[local]", palette.accent))
-   } else if record.pinned {
-      Some(("[pin]", palette.status_warn))
-   } else if record.active_transport == TransportKind::Qsh {
-      Some(("[qsh]", palette.border_net))
-   } else {
-      None
-   };
+   let badge = host_badge(record, palette);
    let name_text = if badge.is_some() || record.spec.label.is_some() {
       let pad = name_width.saturating_sub(record.spec.name.chars().count());
       format!("{}{}", record.spec.name, " ".repeat(pad))
