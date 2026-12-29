@@ -49,7 +49,7 @@ transport = "qsh"
 
 By default `pspsps` uses the terminal's native ANSI 16-color palette and transparent background (`theme = "ansi"`), and automatically disables color when `NO_COLOR` is set.
 
-You can select a theme file via `--theme <name>` (`PSPSPS_THEME`) and `--themes-dir <dir>` (`PSPSPS_THEMES_DIR`), or configure colors inline in `config.toml`. Both `pspsps` `.toml` themes and `btop` `.theme` files are supported (searched in `--themes-dir`, `$XDG_CONFIG_HOME/pspsps/themes`, `~/.config/pspsps/themes`, and `/etc/pspsps/themes`).
+You can select a theme file via `--theme <name>` (`PSPSPS_THEME`) and `--themes-dir <dir>` (`PSPSPS_THEMES_DIR`), or configure colors inline in `config.toml`. Both `pspsps` `.toml` themes and `btop` `.theme` files are supported (searched in `--themes-dir`, `$XDG_CONFIG_HOME/pspsps/themes`, `~/.config/pspsps/themes`, `/etc/pspsps/themes`, and standard `btop` theme directories).
 
 ```toml
 theme = "ansi" # or "mono", a theme name, or a direct file path

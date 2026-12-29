@@ -109,7 +109,7 @@ pub struct DetailView<'view> {
    pub proc_filter_active: bool,
    pub proc_rows:          &'view [ProcRow],
    pub proc_table_state:   &'view mut TableState,
-   pub inspected_pid:      Option<u32>,
+   pub inspected_proc:     Option<&'view RawProc>,
    pub poll_interval_ms:   u64,
    pub toast:              Option<&'view str>,
    pub theme:              &'view Theme,
@@ -1036,19 +1036,24 @@ fn render_proc_box(frame: &mut Frame, area: Rect, view: &mut DetailView<'_>) {
       return;
    }
 
-   let inspected = view
-      .inspected_pid
-      .and_then(|pid| snapshot.procs.iter().find(|proc| proc.pid == pid));
+   let inspected = view.inspected_proc.map(|cached| {
+      snapshot
+         .procs
+         .iter()
+         .find(|proc| proc.pid == cached.pid)
+         .map_or((cached, true), |live| (live, false))
+   });
    let parts = Layout::vertical([
       Constraint::Length(if inspected.is_some() { 4 } else { 0 }),
       Constraint::Min(2),
    ])
    .split(inner);
-   if let Some(proc_info) = inspected {
+   if let Some((proc_info, exited)) = inspected {
       render_proc_inspector(
          frame,
          parts[0],
          proc_info,
+         exited,
          view.record.cwd_cache.as_ref(),
          palette,
       );
@@ -1129,6 +1134,7 @@ fn render_proc_inspector(
    frame: &mut Frame,
    area: Rect,
    proc_info: &RawProc,
+   exited: bool,
    cwd_cache: Option<&CachedCwd>,
    palette: &Theme,
 ) {
@@ -1136,7 +1142,12 @@ fn render_proc_inspector(
       Some(cached) if cached.pid == proc_info.pid => {
          cached.path.as_deref().unwrap_or("(unavailable)").to_owned()
       },
-      _ => String::from("loading..."),
+      _ => String::from(if exited { "(exited)" } else { "loading..." }),
+   };
+   let state_span = if exited {
+      bold_span("exited ", palette.status_err)
+   } else {
+      fg_span(format!("{} ", proc_info.state), palette.fg)
    };
    let lines = vec![
       Line::from(vec![
@@ -1147,7 +1158,7 @@ fn render_proc_inspector(
          fg_span("USER ", palette.muted),
          fg_span(format!("{} ", proc_info.user), palette.net_rx.mid),
          fg_span("STATE ", palette.muted),
-         fg_span(format!("{} ", proc_info.state), palette.fg),
+         state_span,
          fg_span("THR ", palette.muted),
          fg_span(format!("{} ", proc_info.threads), palette.fg),
          fg_span("RSS ", palette.muted),

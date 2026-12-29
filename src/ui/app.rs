@@ -76,6 +76,7 @@ use crate::{
       ProcCpuScale,
       ProcRow,
       ProcSortKey,
+      RawProc,
       TransportKind,
    },
    ui::{
@@ -201,17 +202,17 @@ struct OverviewState {
 
 #[derive(Default)]
 struct DetailState {
-   host_id:       HostId,
-   boxes:         DetailBoxes,
-   net_iface:     Option<String>,
-   proc_sort_key: ProcSortKey,
-   proc_reversed: bool,
-   proc_tree:     bool,
-   filter:        FilterInput,
-   table_state:   TableState,
-   inspected_pid: Option<u32>,
-   hitboxes:      DetailHitboxes,
-   last_click:    Option<ClickTrack>,
+   host_id:        HostId,
+   boxes:          DetailBoxes,
+   net_iface:      Option<String>,
+   proc_sort_key:  ProcSortKey,
+   proc_reversed:  bool,
+   proc_tree:      bool,
+   filter:         FilterInput,
+   table_state:    TableState,
+   inspected_proc: Option<RawProc>,
+   hitboxes:       DetailHitboxes,
+   last_click:     Option<ClickTrack>,
 }
 
 #[derive(Default)]
@@ -385,10 +386,26 @@ impl<'mgr> App<'mgr> {
          HostEventKind::Frame(frame) => {
             if !self.flags.paused {
                record.metrics.ingest_frame(*frame);
+               if event.host_id == self.detail.host_id
+                  && let Some(ref mut inspected) = self.detail.inspected_proc
+                  && let Some(live) = record
+                     .metrics
+                     .snapshot()
+                     .and_then(|snap| snap.procs.iter().find(|proc| proc.pid == inspected.pid))
+               {
+                  *inspected = live.clone();
+               }
             }
          },
          HostEventKind::ProcCwd { pid, cwd } => {
-            record.cwd_cache = Some(CachedCwd { pid, path: cwd });
+            let preserve_existing = cwd.is_none()
+               && record
+                  .cwd_cache
+                  .as_ref()
+                  .is_some_and(|cached| cached.pid == pid && cached.path.is_some());
+            if !preserve_existing {
+               record.cwd_cache = Some(CachedCwd { pid, path: cwd });
+            }
          },
          HostEventKind::Rtt(rtt_micros) => record.rtt_micros = Some(rtt_micros),
          HostEventKind::TransportChanged(transport) => record.active_transport = transport,
@@ -738,7 +755,7 @@ impl<'mgr> App<'mgr> {
    fn select_detail_host(&mut self, host_id: HostId) {
       self.detail.host_id = host_id;
       self.detail.net_iface = None;
-      self.detail.inspected_pid = None;
+      self.detail.inspected_proc = None;
       self.detail.table_state.select(Some(0));
    }
 
@@ -758,8 +775,8 @@ impl<'mgr> App<'mgr> {
    fn handle_detail_key(&mut self, key: KeyEvent) {
       match (key.code, key.modifiers) {
          (KeyCode::Esc | KeyCode::Backspace, _) => {
-            if self.detail.inspected_pid.is_some() {
-               self.detail.inspected_pid = None;
+            if self.detail.inspected_proc.is_some() {
+               self.detail.inspected_proc = None;
             } else {
                self.screen = Screen::Overview;
             }
@@ -880,11 +897,16 @@ impl<'mgr> App<'mgr> {
          return;
       };
       let os_kind = record.metrics.info().map_or(OsKind::Linux, |info| info.os);
+      let inspected_proc = record
+         .metrics
+         .snapshot()
+         .and_then(|snap| snap.procs.iter().find(|proc| proc.pid == entry.pid))
+         .cloned();
       self.detail.host_id = entry.host_id;
       self.detail.net_iface = None;
       self.detail.filter.text.clear();
       self.detail.filter.active = false;
-      self.detail.inspected_pid = Some(entry.pid);
+      self.detail.inspected_proc = inspected_proc;
       self.screen = Screen::Detail;
 
       let rows = self.current_proc_rows();
@@ -983,6 +1005,7 @@ impl<'mgr> App<'mgr> {
          .selected()
          .and_then(|idx| rows.get(idx))
       else {
+         self.detail.inspected_proc = None;
          return;
       };
       let Some(record) = self.records.get(self.detail.host_id) else {
@@ -995,10 +1018,15 @@ impl<'mgr> App<'mgr> {
       else {
          return;
       };
-      if self.detail.inspected_pid == Some(raw_proc.pid) {
-         self.detail.inspected_pid = None;
+      if self
+         .detail
+         .inspected_proc
+         .as_ref()
+         .is_some_and(|proc| proc.pid == raw_proc.pid)
+      {
+         self.detail.inspected_proc = None;
       } else {
-         self.detail.inspected_pid = Some(raw_proc.pid);
+         self.detail.inspected_proc = Some(raw_proc.clone());
          let os_kind = record.metrics.info().map_or(OsKind::Linux, |info| info.os);
          self
             .manager
@@ -1154,7 +1182,7 @@ impl<'mgr> App<'mgr> {
          proc_filter_active: self.detail.filter.active,
          proc_rows:          &proc_rows,
          proc_table_state:   &mut self.detail.table_state,
-         inspected_pid:      self.detail.inspected_pid,
+         inspected_proc:     self.detail.inspected_proc.as_ref(),
          poll_interval_ms:   self.poll_interval_ms,
          toast:              self.toast.as_ref().map(|item| item.message.as_str()),
          theme:              &self.theme,

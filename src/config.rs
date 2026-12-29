@@ -498,16 +498,20 @@ fn find_unquoted(text: &str, needle: char) -> Option<usize> {
    None
 }
 
-fn config_base_dirs() -> Vec<PathBuf> {
+fn config_base_dirs_for(app: &str) -> Vec<PathBuf> {
    let mut dirs = Vec::new();
    if let Some(config_home) = env::var_os("XDG_CONFIG_HOME") {
-      dirs.push(PathBuf::from(config_home).join(CONFIG_DIR_NAME));
+      dirs.push(PathBuf::from(config_home).join(app));
    }
    if let Some(home) = env::var_os("HOME") {
-      dirs.push(PathBuf::from(home).join(".config").join(CONFIG_DIR_NAME));
+      dirs.push(PathBuf::from(home).join(".config").join(app));
    }
-   dirs.push(PathBuf::from("/etc").join(CONFIG_DIR_NAME));
+   dirs.push(PathBuf::from("/etc").join(app));
    dirs
+}
+
+fn config_base_dirs() -> Vec<PathBuf> {
+   config_base_dirs_for(CONFIG_DIR_NAME)
 }
 
 fn load_sources(cli: &Cli) -> Result<Option<FileConfig>> {
@@ -584,7 +588,18 @@ fn find_theme_file(name: &str, extra_dir: Option<&Path>) -> Option<PathBuf> {
       return Some(PathBuf::from(name));
    }
    let mut dirs: Vec<PathBuf> = extra_dir.map(Path::to_path_buf).into_iter().collect();
-   dirs.extend(config_base_dirs().into_iter().map(|dir| dir.join("themes")));
+   dirs.extend(
+      config_base_dirs_for(CONFIG_DIR_NAME)
+         .into_iter()
+         .map(|dir| dir.join("themes")),
+   );
+   dirs.extend(
+      config_base_dirs_for("btop")
+         .into_iter()
+         .map(|dir| dir.join("themes")),
+   );
+   dirs.push(PathBuf::from("/usr/local/share/btop/themes"));
+   dirs.push(PathBuf::from("/usr/share/btop/themes"));
    for dir in dirs {
       for candidate in [
          dir.join(format!("{name}.toml")),
