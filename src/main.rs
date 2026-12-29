@@ -21,7 +21,9 @@ use swarm::{
       Chain,
       Result,
    },
+   probe::wire,
    transport::FleetManager,
+   types::DEFAULT_INTERVAL_MS,
    ui,
 };
 
@@ -37,6 +39,12 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: &Cli) -> Result<()> {
+   if let Some(pid) = cli.probe_cwd {
+      return wire::run_probe_cwd(pid);
+   }
+   if cli.probe {
+      return wire::run_probe_stdout(cli.interval_ms.unwrap_or(DEFAULT_INTERVAL_MS));
+   }
    let app_config = AppConfig::load(cli)?;
    let original_hook = panic::take_hook();
    panic::set_hook(Box::new(move |info| {

@@ -10,7 +10,6 @@ use std::{
       Path,
       PathBuf,
    },
-   process::Command,
    time::Duration,
 };
 
@@ -21,6 +20,7 @@ use crate::{
       Error,
       Result,
    },
+   probe::collect::local_hostname,
    types::{
       DEFAULT_INTERVAL_MS,
       HostSpec,
@@ -64,6 +64,14 @@ pub struct Cli {
    /// Disable local /proc fast-path and always use remote transport.
    #[pound(long)]
    pub no_local: bool,
+
+   /// Run headless native probe stream on stdout (used over SSH/qsh).
+   #[pound(long)]
+   pub probe: bool,
+
+   /// Print the current working directory of a PID on stdout and exit.
+   #[pound(long, value_name = "PID")]
+   pub probe_cwd: Option<u32>,
 
    /// Use quicsh (`qsh`) with automatic fallback to `ssh` for remote hosts.
    #[pound(long)]
@@ -730,6 +738,9 @@ fn detect_local_hostname() -> Option<String> {
       let head = raw.trim().split('.').next()?;
       (!head.is_empty()).then(|| head.to_owned())
    };
+   if let Some(hostname) = local_hostname().and_then(|raw| short(&raw)) {
+      return Some(hostname);
+   }
    for path in ["/proc/sys/kernel/hostname", "/etc/hostname"] {
       if let Ok(content) = fs::read_to_string(path)
          && let Some(hostname) = short(&content)
@@ -737,18 +748,8 @@ fn detect_local_hostname() -> Option<String> {
          return Some(hostname);
       }
    }
-   if let Ok(value) = env::var("HOSTNAME")
-      && let Some(hostname) = short(&value)
-   {
-      return Some(hostname);
-   }
-   let output = Command::new("uname").arg("-n").output().ok()?;
-   let text = output
-      .status
-      .success()
-      .then(|| String::from_utf8(output.stdout).ok())
-      .flatten()?;
-   short(&text)
+   let value = env::var("HOSTNAME").ok()?;
+   short(&value)
 }
 
 struct SshBlock {

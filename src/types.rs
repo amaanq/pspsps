@@ -212,11 +212,15 @@ impl RawCpuTicks {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RawCpuSample {
-   Linux {
+   /// Cumulative CPU tick counters (Linux `/proc/stat` or macOS Mach
+   /// `host_processor_info`), supporting exact delta total and per-core usage.
+   Ticks {
       total: RawCpuTicks,
       cores: Vec<RawCpuTicks>,
    },
-   Darwin {
+   /// Pre-computed aggregate percentages in tenths of a percent (shell fallback
+   /// on Darwin hosts without `swarm --probe`).
+   Percent {
       user_tenths:   u16,
       system_tenths: u16,
       idle_tenths:   u16,
@@ -311,6 +315,17 @@ impl GpuVendor {
          "0x8086" | "0X8086" => Self::Intel,
          "0x10de" | "0x10DE" | "0X10de" | "0X10DE" => Self::Nvidia,
          _ => Self::Other,
+      }
+   }
+
+   #[must_use]
+   pub const fn wire_name(self) -> &'static str {
+      match self {
+         Self::Amd => "amd",
+         Self::Nvidia => "nvidia",
+         Self::Intel => "intel",
+         Self::Apple => "apple",
+         Self::Other => "other",
       }
    }
 }

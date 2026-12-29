@@ -1376,6 +1376,7 @@ version = "0.1.0"
 dependencies = [
  "crossterm",
  "flub",
+ "libc",
  "pound",
  "quicsh",
  "ratatui",

@@ -221,7 +221,7 @@ impl HostMetrics {
       disks: Vec<RawDiskDev>,
       received_at: Instant,
    ) {
-      if let Some(RawCpuSample::Linux { total, cores }) = cpu {
+      if let Some(RawCpuSample::Ticks { total, cores }) = cpu {
          self.previous_cpu_ticks = Some(total);
          self.previous_core_ticks = cores;
       } else {
@@ -299,7 +299,7 @@ fn cpu_metrics(
    previous_cores: &[RawCpuTicks],
 ) -> (CpuBreakdown, Vec<u16>) {
    match sample {
-      Some(&RawCpuSample::Linux {
+      Some(&RawCpuSample::Ticks {
          ref total,
          ref cores,
       }) => {
@@ -311,7 +311,7 @@ fn cpu_metrics(
             .collect();
          (breakdown, per_core)
       },
-      Some(&RawCpuSample::Darwin {
+      Some(&RawCpuSample::Percent {
          user_tenths,
          system_tenths,
          idle_tenths: _idle_tenths,
@@ -891,7 +891,7 @@ mod tests {
          RawFrame {
             seq,
             received_at: at,
-            cpu: Some(RawCpuSample::Linux {
+            cpu: Some(RawCpuSample::Ticks {
                total: RawCpuTicks {
                   user,
                   idle,

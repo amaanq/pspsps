@@ -249,7 +249,7 @@ impl FrameDecoder {
       match self.section {
          Section::Stat => {
             if let Some((total, cores)) = parse_proc_stat(&text) {
-               self.frame.cpu = Some(RawCpuSample::Linux { total, cores });
+               self.frame.cpu = Some(RawCpuSample::Ticks { total, cores });
             }
          },
          Section::CpuFreq => self.frame.cpu_freq_khz = parse_cpufreq_section(&text),
@@ -321,7 +321,8 @@ fn parse_section_marker(line: &str) -> Section {
    }
 }
 
-fn parse_scaled_decimal(text: &str, scale: u32) -> Option<u64> {
+#[must_use]
+pub fn parse_scaled_decimal(text: &str, scale: u32) -> Option<u64> {
    let trimmed = text.trim();
    let (int_part, frac_part) = trimmed.split_once('.').unwrap_or((trimmed, ""));
    if int_part.is_empty() || !int_part.chars().all(|digit| digit.is_ascii_digit()) {
@@ -772,7 +773,8 @@ pub fn parse_df_mounts(text: &str) -> Vec<RawMount> {
       .collect()
 }
 
-fn is_pseudo_mount(device: &str, mount_point: &str) -> bool {
+#[must_use]
+pub fn is_pseudo_mount(device: &str, mount_point: &str) -> bool {
    const PSEUDO_DEVS: [&str; 22] = [
       "none",
       "ramfs",
@@ -1055,20 +1057,20 @@ fn lookup_systemd_hwdb(vendor_id: &str, device_id: &str) -> Option<String> {
 pub fn parse_darwin_cpu(text: &str) -> Option<RawCpuSample> {
    for trimmed in text.lines().map(str::trim) {
       if let Some(rest) = trimmed.strip_prefix("CPU usage:") {
-         return Some(RawCpuSample::Darwin {
+         return Some(RawCpuSample::Percent {
             user_tenths:   parse_cpu_usage_percent(rest, "user")?,
             system_tenths: parse_cpu_usage_percent(rest, "sys")?,
             idle_tenths:   parse_cpu_usage_percent(rest, "idle")?,
          });
       }
       let fields: Vec<&str> = trimmed.split_whitespace().collect();
-      if fields.len() == 3
+      if (fields.len() == 3 || fields.len() == 6)
          && fields
             .iter()
             .all(|field| field.chars().all(|ch| ch.is_ascii_digit() || ch == '.'))
       {
          let parse_pct = |raw: &str| u16::try_from(parse_scaled_decimal(raw, 1)?).ok();
-         return Some(RawCpuSample::Darwin {
+         return Some(RawCpuSample::Percent {
             user_tenths:   parse_pct(fields[0])?,
             system_tenths: parse_pct(fields[1])?,
             idle_tenths:   parse_pct(fields[2])?,

@@ -58,8 +58,7 @@ pub fn render_cpu_box(frame: &mut Frame, area: Rect, record: &HostRecord, palett
    };
 
    let cpu = snapshot.cpu_total;
-   let has_side =
-      (!snapshot.cpu_cores_tenths.is_empty() || !snapshot.gpus.is_empty()) && area.width >= 64;
+   let has_side = area.width >= 64;
    let mut title = vec![bold_span(" cpu ", palette.border_cpu)];
    if !has_side {
       let model = record

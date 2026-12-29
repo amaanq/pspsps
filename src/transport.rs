@@ -46,7 +46,7 @@ use crate::{
       DecodedMessage,
       FrameDecoder,
    },
-   probe,
+   probe::collect as probe,
    types::{
       ConnectionState,
       DEFAULT_INTERVAL_MS,
