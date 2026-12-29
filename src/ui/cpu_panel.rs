@@ -235,7 +235,7 @@ fn plan_core_grid(
       if min_needed <= usable {
          let per_col = usable.saturating_sub(columns.saturating_sub(1) * gap) / columns;
          let extra = per_col.saturating_sub(fixed);
-         let spark_width = if extra >= 3 { (extra - 1).min(12) } else { 0 };
+         let spark_width = if extra >= 3 { extra - 1 } else { 0 };
          return Some(CoreGridPlan {
             columns,
             idx_digits,
@@ -499,7 +499,7 @@ fn render_cpu_core_clusters(
 
    let group_count = cores.len().div_ceil(group_size);
    let rows_needed = group_count.div_ceil(columns);
-   let bar_width = cell_width.saturating_sub(label_w + 6).min(12);
+   let bar_width = cell_width.saturating_sub(label_w + 6);
    let mut lines = Vec::with_capacity(rows_needed.min(avail_rows));
    for row_idx in 0..rows_needed.min(avail_rows) {
       let mut spans = vec![Span::raw(" ")];
@@ -752,5 +752,12 @@ mod tests {
       let side = compute_side_width(inner, 32, slice::from_ref(&gpu));
       let layout = plan_gpu_layout(slice::from_ref(&gpu), usize::from(side - 2));
       assert_eq!(layout.name_width, "Radeon RX 9070/9070 XT".len());
+
+      let grid_w = usize::from(side - 2);
+      let plan = plan_core_grid(32, grid_w, 16).unwrap();
+      let slack = grid_w
+         .saturating_sub(2)
+         .saturating_sub(plan.columns * plan.cell_width());
+      assert!(slack <= plan.columns * plan.gap + plan.columns);
    }
 }

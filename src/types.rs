@@ -517,7 +517,7 @@ where
    }
 }
 
-pub const MINI_HISTORY_LEN: usize = 24;
+pub const MINI_HISTORY_LEN: usize = 128;
 
 #[derive(Debug, Clone, Default)]
 pub struct HostHistory {
