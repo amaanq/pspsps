@@ -1,6 +1,13 @@
 {
   description = "Native multi-host system monitor over SSH";
 
+  nixConfig = {
+    extra-substituters = [ "https://ci.amaanq.com/projects/pspsps/nix-cache" ];
+    extra-trusted-public-keys = [
+      "ci.amaanq.com-1:nvZpUFAtJsa1V6q0l5SpCHzqDQSBan+ofJ5F6K+Zjv0="
+    ];
+  };
+
   outputs =
     { self, ... }@args:
     let
@@ -20,6 +27,7 @@
 
       manifest = (lib.importTOML ./Cargo.toml).package;
       hasWild = plat: plat.isLinux && (plat.isx86_64 || plat.isAarch64);
+      hasQuicsh = plat: plat.isx86_64 || plat.isAarch64;
 
       pkgSrc = lib.fileset.toSource {
         root = ./.;
@@ -85,8 +93,10 @@
         in
         {
           inherit pspsps;
-          pspsps-quicsh = mkPkg [ "quicsh" ];
           default = pspsps;
+        }
+        // lib.optionalAttrs (hasQuicsh pkgs.stdenv.hostPlatform) {
+          pspsps-quicsh = mkPkg [ "quicsh" ];
         }
       );
 
@@ -166,7 +176,9 @@
             nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ clippy ];
             buildPhase = ''
               cargo clippy --all-targets --offline --locked -- -D warnings
-              cargo clippy --all-targets --features quicsh --offline --locked -- -D warnings
+              ${lib.optionalString (hasQuicsh pkgs.stdenv.hostPlatform) ''
+                cargo clippy --all-targets --features quicsh --offline --locked -- -D warnings
+              ''}
             '';
             doCheck = false;
             installPhase = "touch $out";
