@@ -6,41 +6,59 @@
     let
       inputs = (import ./.tack) { overrides = args.tackOverrides or { }; };
       inherit (inputs.nixpkgs) lib;
-      inherit (lib) genAttrs optionals;
 
       eachSystem =
         f:
-        genAttrs (lib.systems.doubles.linux ++ lib.systems.doubles.darwin) (
-          system: f (inputs.nixpkgs.legacyPackages.${system} or (import inputs.nixpkgs { inherit system; }))
+        lib.genAttrs (lib.systems.doubles.linux ++ lib.systems.doubles.darwin) (
+          system:
+          let
+            pkgs = inputs.nixpkgs.legacyPackages.${system} or (import inputs.nixpkgs { inherit system; });
+            fenix = inputs.fenix.packages.${system} or null;
+          in
+          f { inherit pkgs system fenix; }
         );
 
-      hasFenix = system: inputs.fenix.packages ? ${system};
+      manifest = (lib.importTOML ./Cargo.toml).package;
       hasWild = plat: plat.isLinux && (plat.isx86_64 || plat.isAarch64);
+
+      pkgSrc = lib.fileset.toSource {
+        root = ./.;
+        fileset = lib.fileset.unions [
+          ./Cargo.lock
+          ./Cargo.toml
+          ./src
+        ];
+      };
+
+      fmtSrc = lib.fileset.toSource {
+        root = ./.;
+        fileset = lib.fileset.unions [
+          ./.cargo
+          ./.rustfmt.toml
+          ./.tack
+          ./.tombi.toml
+          ./Cargo.toml
+          ./flake.nix
+          ./src
+        ];
+      };
     in
     {
       packages = eachSystem (
-        pkgs:
+        { pkgs, fenix, ... }:
         let
-          packageName = "pspsps";
-          inherit (pkgs.stdenv.hostPlatform) system;
           rustPlatform =
-            if hasFenix system then
-              let
-                fenixPkgs = inputs.fenix.packages.${system};
-              in
-              pkgs.makeRustPlatform {
-                inherit (fenixPkgs.latest) cargo rustc;
-              }
+            if fenix != null then
+              pkgs.makeRustPlatform { inherit (fenix.latest) cargo rustc; }
             else
               pkgs.rustPlatform;
-          mkPspsps =
-            {
-              buildFeatures ? [ ],
-            }:
+
+          mkPkg =
+            buildFeatures:
             rustPlatform.buildRustPackage {
-              pname = packageName;
-              src = ./.;
-              version = "0.2.0";
+              pname = manifest.name;
+              inherit (manifest) version;
+              src = pkgSrc;
               inherit buildFeatures;
 
               cargoLock = {
@@ -50,7 +68,7 @@
                 };
               };
 
-              nativeBuildInputs = optionals (hasWild pkgs.stdenv.hostPlatform) [
+              nativeBuildInputs = lib.optionals (hasWild pkgs.stdenv.hostPlatform) [
                 pkgs.clang
                 pkgs.wild
               ];
@@ -60,51 +78,107 @@
               };
 
               meta = {
-                description = "Native multi-host system monitor over SSH";
-                homepage = "https://github.com/amaanq/pspsps";
+                inherit (manifest) description;
+                homepage = manifest.repository;
                 license = lib.licenses.mit;
                 maintainers = [ lib.maintainers.amaanq ];
-                mainProgram = packageName;
+                mainProgram = manifest.name;
               };
             };
+
+          pspsps = mkPkg [ ];
         in
         {
-          pspsps = mkPspsps { };
-          pspsps-quicsh = mkPspsps { buildFeatures = [ "quicsh" ]; };
-          default = self.packages.${system}.pspsps;
+          inherit pspsps;
+          pspsps-quicsh = mkPkg [ "quicsh" ];
+          default = pspsps;
         }
       );
 
       devShells = eachSystem (
-        pkgs:
-        let
-          inherit (pkgs.stdenv.hostPlatform) system;
-          toolchain =
-            if hasFenix system then
-              inputs.fenix.packages.${system}.complete.withComponents [
-                "cargo"
-                "clippy"
-                "rust-src"
-                "rustc"
-                "rustfmt"
-                "rust-analyzer"
-              ]
-            else
-              pkgs.rustc;
-        in
+        {
+          pkgs,
+          system,
+          fenix,
+        }:
         {
           default = pkgs.mkShell {
+            inputsFrom = [ self.packages.${system}.pspsps ];
             packages = [
               pkgs.nixfmt
               pkgs.tombi
-              toolchain
-            ]
-            ++ optionals (hasWild pkgs.stdenv.hostPlatform) [
-              pkgs.clang
-              pkgs.wild
+              (
+                if fenix != null then
+                  fenix.complete.withComponents [
+                    "cargo"
+                    "clippy"
+                    "rust-src"
+                    "rustc"
+                    "rustfmt"
+                    "rust-analyzer"
+                  ]
+                else
+                  pkgs.rustc
+              )
             ];
           };
         }
       );
+
+      checks = eachSystem (
+        {
+          pkgs,
+          system,
+          fenix,
+        }:
+        let
+          pspsps = self.packages.${system}.pspsps;
+          fmtTools =
+            if fenix != null then
+              [
+                (fenix.latest.withComponents [
+                  "cargo"
+                  "rustfmt"
+                ])
+              ]
+            else
+              [
+                pkgs.cargo
+                pkgs.rustfmt
+              ];
+          clippy = if fenix != null then fenix.latest.clippy else pkgs.clippy;
+        in
+        {
+          fmt =
+            pkgs.runCommand "pspsps-fmt-check"
+              {
+                nativeBuildInputs = fmtTools ++ [
+                  pkgs.nixfmt
+                  pkgs.tombi
+                ];
+              }
+              ''
+                export XDG_CACHE_HOME="$TMPDIR"
+                cd ${fmtSrc}
+                cargo fmt --all -- --check
+                tombi format --offline --check
+                find . -name '*.nix' -exec nixfmt --check {} +
+                touch $out
+              '';
+
+          clippy = pspsps.overrideAttrs (old: {
+            pname = "pspsps-clippy";
+            nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ clippy ];
+            buildPhase = ''
+              cargo clippy --all-targets --offline --locked -- -D warnings
+              cargo clippy --all-targets --features quicsh --offline --locked -- -D warnings
+            '';
+            doCheck = false;
+            installPhase = "touch $out";
+          });
+        }
+      );
+
+      formatter = eachSystem ({ pkgs, ... }: pkgs.nixfmt);
     };
 }

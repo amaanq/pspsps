@@ -5,6 +5,8 @@
 !.editorconfig
 !.envrc
 !.gitignore
+!.github/
+!.github/**
 !.rustfmt.toml
 !.tack/
 !.tack/**

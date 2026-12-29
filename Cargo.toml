@@ -9,6 +9,16 @@ repository   = "https://github.com/amaanq/pspsps"
 license      = "MIT"
 keywords     = [ "monitor", "ssh", "system", "tui" ]
 categories   = [ "command-line-utilities" ]
+exclude      = [
+  ".cade",
+  ".cargo/",
+  ".editorconfig",
+  ".github/",
+  ".rustfmt.toml",
+  ".tack/",
+  ".tombi.toml",
+  "flake.nix",
+]
 
 [dependencies]
 crossterm = { version = "0.29.0", default-features = false, features = [ "events" ] }
@@ -53,6 +63,7 @@ missing_trait_methods           = "allow"
 mod_module_files                = "allow"
 module_name_repetitions         = "allow"
 multiple_crate_versions         = "allow"
+must_use_without_reason         = "allow"
 needless_borrowed_reference     = "allow"
 question_mark_used              = "allow"
 ref_patterns                    = "allow"
