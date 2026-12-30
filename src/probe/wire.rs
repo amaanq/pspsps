@@ -368,52 +368,21 @@ where
 #[cfg(target_os = "macos")]
 #[expect(
    unsafe_code,
-   reason = "POSIX geteuid check before optional sudo elevation"
+   reason = "POSIX geteuid check before optional setuid wrapper exec"
 )]
 fn maybe_elevate_darwin(args: &[&str]) {
    use std::{
-      env,
       os::unix::process::CommandExt as _,
-      path::{
-         Path,
-         PathBuf,
-      },
-      process::{
-         Command,
-         Stdio,
-      },
+      path::Path,
+      process::Command,
    };
 
+   const WRAPPER: &str = "/usr/local/libexec/pspsps-probe";
    // SAFETY: `geteuid` has no preconditions and returns the effective UID.
-   if unsafe { libc::geteuid() } == 0 {
+   if unsafe { libc::geteuid() } == 0 || !Path::new(WRAPPER).is_file() {
       return;
    }
-   let system_bin = Path::new("/run/current-system/sw/bin/pspsps");
-   let bin = if system_bin.is_file() {
-      system_bin.to_path_buf()
-   } else if let Some(arg0) = env::args_os()
-      .next()
-      .filter(|arg| Path::new(arg).is_absolute())
-   {
-      PathBuf::from(arg0)
-   } else {
-      let Ok(exe) = env::current_exe() else {
-         return;
-      };
-      exe
-   };
-   let allowed = Command::new("sudo")
-      .args(["-n", "-l"])
-      .arg(&bin)
-      .args(args)
-      .stdin(Stdio::null())
-      .stdout(Stdio::null())
-      .stderr(Stdio::null())
-      .status()
-      .is_ok_and(|status| status.success());
-   if allowed {
-      let _ = Command::new("sudo").arg("-n").arg(&bin).args(args).exec();
-   }
+   let _ = Command::new(WRAPPER).args(args).exec();
 }
 
 fn write_cpu<Writer>(out: &mut Writer, cpu: &RawCpuSample) -> io::Result<()>
