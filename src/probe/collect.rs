@@ -38,6 +38,8 @@ pub struct LocalProbeCache {
    pub procs:         Vec<RawProc>,
    pub uid_names:     HashMap<u32, String>,
    pub prev_proc_cpu: HashMap<u32, ProcCpuPrev>,
+   #[cfg(target_os = "linux")]
+   pub intel:         super::intel::IntelCache,
 }
 
 #[must_use]

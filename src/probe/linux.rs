@@ -132,6 +132,7 @@ pub fn collect_frame(seq: u64, interval_ms: u64, cache: &mut LocalProbeCache) ->
    if should_refresh(seq, interval_ms, 1000) {
       cache.sensors = collect_sensors();
       cache.gpus = collect_gpus();
+      cache.intel.update(&mut cache.gpus);
    }
    if should_refresh(seq, interval_ms, 500) {
       let uptime_secs = uptime_text
@@ -175,7 +176,7 @@ fn sysconf_u64(name: c_int) -> Option<u64> {
    u64::try_from(val).ok().filter(|&num| num > 0)
 }
 
-fn read_optional_u64(path: &Path) -> Option<u64> {
+pub fn read_optional_u64(path: &Path) -> Option<u64> {
    read_to_string(path).ok()?.trim().parse::<u64>().ok()
 }
 

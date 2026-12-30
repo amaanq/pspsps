@@ -552,6 +552,7 @@ fn gpu_vram_text(gpu: &RawGpu) -> String {
       (Some(used), Some(total)) => {
          format!("{}/{}", format_bytes_short(used), format_bytes_short(total))
       },
+      (Some(used), None) => format_bytes_short(used),
       _ => String::from("--"),
    }
 }
@@ -642,7 +643,6 @@ fn gpu_line(idx: usize, gpu: &RawGpu, palette: &Theme, layout: &GpuLayout) -> Li
          dim_span(format!("{padded}  suspended (D3)"), palette.muted),
       ]);
    }
-   let busy = gpu.busy_tenths.unwrap_or(0);
    let vram_w = layout.vram_width;
    let temp_w = layout.temp_width;
    let pow_w = layout.pow_width;
@@ -654,16 +654,23 @@ fn gpu_line(idx: usize, gpu: &RawGpu, palette: &Theme, layout: &GpuLayout) -> Li
          palette.fg,
       ),
    ];
-   spans.extend(meter_bar_gradient(
-      busy,
-      layout.bar_width,
-      MeterPalette::Cpu,
-      palette,
-   ));
-   spans.push(fg_span(
-      format!(" {:>5}", format_tenths(busy)),
-      palette.pct_color(busy),
-   ));
+   if let Some(busy) = gpu.busy_tenths {
+      spans.extend(meter_bar_gradient(
+         busy,
+         layout.bar_width,
+         MeterPalette::Cpu,
+         palette,
+      ));
+      spans.push(fg_span(
+         format!(" {:>5}", format_tenths(busy)),
+         palette.pct_color(busy),
+      ));
+   } else {
+      spans.push(fg_span(
+         format!("{:>width$}", "--", width = layout.bar_width + 6),
+         palette.muted,
+      ));
+   }
    spans.push(fg_span(
       format!("{gap}{:>vram_w$}", gpu_vram_text(gpu)),
       palette.subtle,

@@ -693,16 +693,16 @@ fn build_temp_gpu_cell(snapshot: &HostSnapshot, palette: &Theme) -> Cell<'static
    )];
    if let Some(gpu) = snapshot.gpus.first() {
       spans.push(fg_span(" \u{2502} ", palette.divider));
-      match gpu.power_state {
-         GpuPowerState::Suspended => spans.push(dim_span("  zzz", palette.muted)),
-         GpuPowerState::Active => {
-            let busy = gpu.busy_tenths.unwrap_or(0);
-            spans.push(fg_span(
+      spans.push(match (gpu.power_state, gpu.busy_tenths) {
+         (GpuPowerState::Suspended, _) => dim_span("  zzz", palette.muted),
+         (GpuPowerState::Active, None) => fg_span("   --", palette.muted),
+         (GpuPowerState::Active, Some(busy)) => {
+            fg_span(
                format!("{:>5}", format_tenths(busy)),
                palette.pct_color(busy),
-            ));
+            )
          },
-      }
+      });
    }
    Cell::from(Line::from(spans))
 }
