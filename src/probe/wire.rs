@@ -41,8 +41,6 @@ use crate::{
 /// Returns an error if writing to stdout fails with a non-`BrokenPipe` I/O
 /// error.
 pub fn run_probe_cwd(pid: u32) -> Result<()> {
-   #[cfg(target_os = "macos")]
-   maybe_elevate_darwin(&["--probe-cwd", &pid.to_string()]);
    if let Some(cwd) = collect_local_proc_cwd(pid) {
       let mut out = io::stdout().lock();
       if let Err(err) = writeln!(out, "{cwd}")
@@ -64,8 +62,6 @@ pub fn run_probe_cwd(pid: u32) -> Result<()> {
 /// fails.
 pub fn run_probe_stdout(interval_ms: u64) -> Result<()> {
    let clamped = interval_ms.max(MIN_INTERVAL_MS);
-   #[cfg(target_os = "macos")]
-   maybe_elevate_darwin(&["--probe", "--interval-ms", &clamped.to_string()]);
    let period = Duration::from_millis(clamped);
    let hello = collect_local_hello()?;
    let stdout = io::stdout();
@@ -363,26 +359,6 @@ where
       )?;
    }
    Ok(())
-}
-
-#[cfg(target_os = "macos")]
-#[expect(
-   unsafe_code,
-   reason = "POSIX geteuid check before optional setuid wrapper exec"
-)]
-fn maybe_elevate_darwin(args: &[&str]) {
-   use std::{
-      os::unix::process::CommandExt as _,
-      path::Path,
-      process::Command,
-   };
-
-   const WRAPPER: &str = "/usr/local/libexec/pspsps-probe";
-   // SAFETY: `geteuid` has no preconditions and returns the effective UID.
-   if unsafe { libc::geteuid() } == 0 || !Path::new(WRAPPER).is_file() {
-      return;
-   }
-   let _ = Command::new(WRAPPER).args(args).exec();
 }
 
 fn write_cpu<Writer>(out: &mut Writer, cpu: &RawCpuSample) -> io::Result<()>
